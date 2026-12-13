@@ -266,9 +266,10 @@ def write_all(project_dir: Path) -> dict:
     pro = sch_dir / "esp32s31-dev.kicad_pro"
     (pcb_dir / "esp32s31-dev.kicad_pro").write_text(
         pro.read_text(encoding="utf-8"), encoding="utf-8")
-    fp_tbl = Path(r"C:\Users\zhang\AppData\Local\Programs\KiCad\10.0"
-                  r"\share\kicad\template\fp-lib-table")
-    shutil.copy2(fp_tbl, pcb_dir / "fp-lib-table")
+    from fluxpcb import env as _env
+    fp_tbl = _env.kicad_fp_lib_table()
+    if fp_tbl and fp_tbl.exists():
+        shutil.copy2(fp_tbl, pcb_dir / "fp-lib-table")
     # local Espressif footprint lib next to the pcb project
     esp_dst = pcb_dir / "Espressif.pretty"
     if not esp_dst.exists():

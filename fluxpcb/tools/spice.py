@@ -14,21 +14,20 @@ import json
 import random
 from pathlib import Path
 
-_CANDIDATES = [
-    r"C:\Users\zhang\AppData\Local\Programs\KiCad\10.0\bin\ngspice.dll",
-    r"C:\Program Files\KiCad\10.0\bin\ngspice.dll",
-    "/usr/lib/x86_64-linux-gnu/libngspice.so",
-    "/usr/local/lib/libngspice.so",
-    "libngspice.so",
-]
-
-
 def find_ngspice() -> str | None:
     import shutil
+    from fluxpcb import env as _env
     exe = shutil.which("ngspice")
     if exe:
         return exe          # standalone console binary preferred
-    for c in _CANDIDATES:
+    lib = _env.ngspice_library()
+    if lib and lib.exists():
+        return str(lib)
+    for c in (
+        "/usr/lib/x86_64-linux-gnu/libngspice.so",
+        "/usr/local/lib/libngspice.so",
+        "libngspice.so",
+    ):
         if Path(c).exists():
             return c
     return None
@@ -84,6 +83,7 @@ def ldo_deck(vout_nom: float = 3.3, i_load: float = 0.3,
              c_bulk_f: float = 10e-6, c_in_f: float = 10e-6,
              esr: float = 0.05, vin: float = 5.0,
              dropout_limit: float = 0.35,
+             c_hf_f: float = 100e-9,
              seed_vals: tuple[float, float, float] | None = None) -> str:
     """AP2112K behavioral model: series (vin-dropout) source with current
     limit; load steps at 5ms. MC variants perturb caps/ESR."""
@@ -95,9 +95,9 @@ V1  in  0   DC {vin}
 R1  in  ldo 0.2
 B1  reg 0   V = MIN(V(ldo), 3.3)
 R3  reg out 0.15
-C1  in  0   {c_in_f:.6e}
-C2  out 0   {c_bulk_f:.6e}
-C3  out 0   {100e-9:.3e}
+C1  in  0   {max(c_in_f, 1e-12):.6e}
+C2  out 0   {max(c_bulk_f, 1e-12):.6e}
+C3  out 0   {max(c_hf_f, 1e-12):.3e}
 R2  out 0   {vout_nom / i_load:.4f}
 V2  pg  0   PULSE(0 1 5m 10u 10u 5m 10m)
 G1  out 0   VALUE = {{ V(pg) > 0.5 ? 0.3 : 0 }}
@@ -115,8 +115,9 @@ def _run_deck(lib_path: str, deck: str) -> list[str]:
     return _NgSpiceLib(lib_path).run(deck)
 
 
-def _mc_one(lib_path: str, i: int, c_bulk: float, c_in: float, esr: float) -> dict:
-    deck = ldo_deck(seed_vals=(c_bulk, c_in, esr))
+def _mc_one(lib_path: str, i: int, c_bulk: float, c_in: float, esr: float,
+            c_hf: float = 100e-9) -> dict:
+    deck = ldo_deck(c_hf_f=c_hf, seed_vals=(c_bulk, c_in, esr))
     vout = _harvest(_run_deck(lib_path, deck), "v(out)")
     if not vout:
         return {"run": i, "error": "no v(out) harvested"}
@@ -129,32 +130,60 @@ def _mc_one(lib_path: str, i: int, c_bulk: float, c_in: float, esr: float) -> di
 def run_mc(project_dir: Path, spec: dict, n_runs: int = 200,
            rng_seed: int = 20261021) -> dict:
     """Transient MC (n_runs) + min/typ/max corner matrix over cap/ESR
-    tolerances; full distribution statistics (p5/p50/p95) in evidence."""
+    tolerances; full distribution statistics (p5/p50/p95) in evidence.
+
+    When a canonical PCB exists, bulk/HF/input capacitances are extracted from
+    actual placed capacitors on 3V3 and 5V rather than hardcoded defaults.
+    """
     lib_path = find_ngspice()
     if lib_path is None:
         return {"status": "blocked", "error": "ngspice不可用(无standalone且无KiCad dll)"}
     power = spec.get("power") or {}
-    rails = [r for r in power.get("rails", []) if isinstance(r, str)]
-    if not rails:
-        rails = ["3V3"]
+    rails = [r if isinstance(r, str) else str(r.get("name", ""))
+             for r in power.get("rails", [])]
+    rails = [r for r in rails if r] or ["3V3"]
+
+    # Extract real board capacitance if a PCB is present
+    from fluxpcb import board_files
+    from fluxpcb.gates import circuit_audit
+    has_pcb = bool([p for p in board_files.gate_boards(project_dir) if ".ckpt" not in p.parts])
+    decap_source = "default_prelayout"
+    c_bulk_nom, c_hf_nom, c_in_nom = 10e-6, 100e-9, 10e-6
+    if has_pcb:
+        decap_source = "pcb_netlist"
+        real = circuit_audit.extract_real_rail_decaps(project_dir)
+        real_u = {k.upper(): v for k, v in real.items()}
+        caps_3v3 = real_u.get("3V3") or real_u.get("3.3V") or real_u.get("VDD") or []
+        caps_5v = real_u.get("5V") or real_u.get("5.0V") or real_u.get("VBUS") or []
+        bulk_uf = sum(c["c_f"] for c in caps_3v3 if c["c_f"] >= 1.0)
+        hf_uf = sum(c["c_f"] for c in caps_3v3 if c["c_f"] < 1.0)
+        in_uf = sum(c["c_f"] for c in caps_5v)
+        c_bulk_nom = bulk_uf * 1e-6 if bulk_uf > 0 else 1e-12
+        c_hf_nom = hf_uf * 1e-6 if hf_uf > 0 else 1e-12
+        c_in_nom = in_uf * 1e-6 if in_uf > 0 else 1e-12
+    else:
+        bulk_uf, hf_uf, in_uf = 10.0, 0.1, 10.0
+
     rng = random.Random(rng_seed)
 
     # corner matrix first: deterministic min/typ/max (caps ±20%, ESR ×0.5..2)
     corners = []
     for name, f_c, f_esr in (("min", 0.8, 0.5), ("typ", 1.0, 1.0),
                               ("max", 1.2, 2.0)):
-        r = _mc_one(lib_path, name, 10e-6 * f_c, 10e-6 * f_c,
-                    0.05 * f_esr)
+        r = _mc_one(lib_path, name, c_bulk_nom * f_c, c_in_nom * f_c,
+                    0.05 * f_esr, c_hf=c_hf_nom * f_c)
         r["corner"] = name
         corners.append(r)
 
     results = []
     for i in range(n_runs):
+        fc = rng.uniform(0.8, 1.2)
         results.append(_mc_one(
             lib_path, i,
-            10e-6 * rng.uniform(0.8, 1.2),      # X5R ±20%
-            10e-6 * rng.uniform(0.8, 1.2),
-            0.05 * rng.uniform(0.5, 2.0)))
+            c_bulk_nom * fc,                    # X5R ±20%
+            c_in_nom * rng.uniform(0.8, 1.2),
+            0.05 * rng.uniform(0.5, 2.0),
+            c_hf=c_hf_nom * fc))
     ok_runs = [r for r in results if "v_min" in r]
     ok_corners = [c for c in corners if "v_min" in c]
     if not ok_runs or not ok_corners:
@@ -170,18 +199,25 @@ def run_mc(project_dir: Path, spec: dict, n_runs: int = 200,
     v_min = min(v_mins[0], min(c["v_min"] for c in ok_corners))
     ripple = max(ripples[-1], max(c["ripple_v"] for c in ok_corners))
     limit_drop_pct = 5.0
+    c_out_total_uf = round(bulk_uf + hf_uf, 4)
+    ldo_cap_ok = (not has_pcb) or (c_out_total_uf >= 1.0)
     judged = {"n_runs": n_runs, "n_ok": len(ok_runs),
               "v_min_v": round(v_min, 4), "v_target_v": 3.3,
               "drop_pct": round((3.3 - v_min) / 3.3 * 100, 3),
               "ripple_v_max": round(ripple, 4),
               "drop_limit_pct": limit_drop_pct,
+              "decap_source": decap_source,
+              "c_out_total_uf": c_out_total_uf,
+              "c_in_total_uf": round(in_uf, 4),
               "dist": {"v_min_p5": round(pct(v_mins, 5), 4),
                        "v_min_p50": round(pct(v_mins, 50), 4),
                        "v_min_p95": round(pct(v_mins, 95), 4),
                        "ripple_p95": round(pct(ripples, 95), 4)},
               "corners": corners,
               "rails": rails}
-    judged["pass"] = judged["drop_pct"] <= limit_drop_pct
+    if not ldo_cap_ok:
+        judged["error"] = f"PCB 3V3 轨实测输出电容 {c_out_total_uf}uF < 1.0uF (LDO 稳压环路无法稳定)"
+    judged["pass"] = (judged["drop_pct"] <= limit_drop_pct) and ldo_cap_ok
     judged["runs"] = results[:10]
     (project_dir / "sim").mkdir(exist_ok=True)
     (project_dir / "sim" / "spice_mc.json").write_text(

@@ -504,6 +504,7 @@ def gerber_state(board_state, layers, drill_path, layer_files):
            'items': items, 'rules': dict(board_state.get('rules') or {}),
            'netPads': net_pads, 'footprints': refs,
            'zones': board_state.get('zones', 0),
+           'zonesExtracted': bool(board_state.get('zonesExtracted', False)),
            'outline': sout}
     gst = S.freeze(gst)
     equiv = {'ok': not extra and not missing and tok,

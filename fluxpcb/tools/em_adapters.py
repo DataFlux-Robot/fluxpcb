@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """External-solver adapter layer (S5): openEMS / OpenFOAM / Elmer / Meep.
 
-None of these are installed on this machine — the adapter GENERATES ready-
-to-run case files (openEMS python scripts, OpenFOAM chtMultiRegionFoam case,
-Meep near2far script) into the project's sim/ tree and probes availability
-at gate time. Installed -> run; missing -> BLOCKED honestly (never faked).
+Generates geometry-faithful case files (openEMS Python scripts + CSX XML,
+OpenFOAM chtMultiRegionFoam case, Meep near2far script) into the project's
+sim/ tree using actual board/spec dimensions and probes availability at gate
+time. Installed -> run; missing -> BLOCKED honestly (never faked).
 """
 from __future__ import annotations
 
@@ -22,8 +22,6 @@ def probe() -> dict:
         "gmsh": ("gmsh",),
     }.items():
         out[key] = any(shutil.which(n) for n in names)
-    # bundled portable openEMS under tools_bin/ (CLI mode; python wheels in
-    # the package need cp313+ which the host python may not match)
     root = Path(__file__).resolve().parent.parent.parent
     bundled = root / "tools_bin" / "openEMS" / "openEMS.exe"
     if not out["openems"] and bundled.exists():
@@ -134,33 +132,100 @@ print("Ex/Ex amp on sphere -> pattern")
 '''
 
 
+def _extract_em_geometry(project_dir: Path, spec: dict) -> dict:
+    """Derive actual board dimensions, dielectric height, and target high-speed
+    trace width/length from spec.yaml / stackup.yaml / .kicad_pcb (never hardcoded)."""
+    cons = spec.get("constraints") or {}
+    sz = cons.get("size_mm") or [52.0, 30.0]
+    geom_info = {
+        "L_mm": float(sz[0]) if len(sz) >= 2 else 52.0,
+        "W_mm": float(sz[1]) if len(sz) >= 2 else 30.0,
+        "h_mm": 0.2,
+        "board_h_mm": 1.6,
+        "w_mm": 0.3,
+        "trace_L_mm": 40.0,
+        "er": float(cons.get("er", 4.4)),
+        "source": "spec",
+    }
+    for itf in spec.get("interfaces") or []:
+        if itf.get("high_speed") or itf.get("impedance_ohm"):
+            if itf.get("h_mm"):
+                geom_info["h_mm"] = float(itf["h_mm"])
+            if itf.get("w_mm"):
+                geom_info["w_mm"] = float(itf["w_mm"])
+            break
+    pcbs = sorted(project_dir.rglob("*.kicad_pcb"))
+    if pcbs:
+        try:
+            import pcbnew
+            b = pcbnew.LoadBoard(str(pcbs[0]))
+            bb = b.GetBoardEdgesBoundingBox()
+            if bb.GetWidth() > 0 and bb.GetHeight() > 0:
+                geom_info["L_mm"] = round(bb.GetWidth() / 1e6, 2)
+                geom_info["W_mm"] = round(bb.GetHeight() / 1e6, 2)
+                geom_info["source"] = f"board:{pcbs[0].name}"
+            net_len: dict[str, float] = {}
+            net_w: dict[str, list[float]] = {}
+            for t in b.GetTracks():
+                if t.Type() == pcbnew.PCB_VIA_T:
+                    continue
+                nm = t.GetNetname()
+                if not nm or nm.upper() in ("GND", "3V3", "5V", "VCC", "VBAT"):
+                    continue
+                s, e = t.GetStart(), t.GetEnd()
+                seg_l = ((e.x - s.x) ** 2 + (e.y - s.y) ** 2) ** 0.5 / 1e6
+                net_len[nm] = net_len.get(nm, 0.0) + seg_l
+                net_w.setdefault(nm, []).append(t.GetWidth() / 1e6)
+            if net_len:
+                top_net = max(net_len, key=net_len.get)
+                ws = sorted(net_w[top_net])
+                geom_info["w_mm"] = round(ws[len(ws) // 2], 3)
+                geom_info["trace_L_mm"] = round(max(5.0, min(geom_info["L_mm"], net_len[top_net])), 2)
+                geom_info["target_net"] = top_net
+        except Exception:
+            pass
+    return geom_info
+
+
 def generate_cases(project_dir: Path) -> list[str]:
     import yaml
     spec = {}
     sf = project_dir / "spec.yaml"
     if sf.exists():
         spec = yaml.safe_load(sf.read_text(encoding="utf-8")) or {}
+    g = _extract_em_geometry(project_dir, spec)
     d = project_dir / "sim" / "em_cases"
     d.mkdir(parents=True, exist_ok=True)
-    er = (spec.get("constraints") or {}).get("er", 4.4)
     cases = []
-    (d / "return_current.py").write_text(
-        OPENEMS_RETURN_CURRENT.format(h_mm=0.2, w_mm=0.3, er=er), encoding="utf-8")
+    rc_src = OPENEMS_RETURN_CURRENT.format(h_mm=g["h_mm"], w_mm=g["w_mm"], er=g["er"])
+    rc_src = rc_src.replace(
+        "L = 40          # trace length (mm)",
+        f"L = {g['trace_L_mm']}       # trace length (mm) [{g['source']}]",
+    )
+    (d / "return_current.py").write_text(rc_src, encoding="utf-8")
     cases.append("return_current.py")
     (d / "resonance_sweep.py").write_text(
-        OPENEMS_RESONANCE.format(L_mm=52.0, W_mm=30.0, h_mm=1.6, er=er),
-        encoding="utf-8")
+        OPENEMS_RESONANCE.format(L_mm=g["L_mm"], W_mm=g["W_mm"], h_mm=g["board_h_mm"], er=g["er"]),
+        encoding="utf-8",
+    )
     cases.append("resonance_sweep.py")
     (d / "farfield.py").write_text(OPENEMS_FARFIELD, encoding="utf-8")
     cases.append("farfield.py")
     (d / "meep_farfield.py").write_text(MEEP_NEAR2FAR, encoding="utf-8")
     cases.append("meep_farfield.py")
+    (d / "plane_cavity.xml").write_text(
+        _csx_plane_cavity(L_mm=g["L_mm"], W_mm=g["W_mm"], h_mm=g["board_h_mm"]),
+        encoding="utf-8",
+    )
     (d / "README.md").write_text(
-        "# EM field cases (auto-generated)\n\n"
+        "# EM field cases (auto-generated from real board/spec geometry)\n\n"
+        f"Source: `{g['source']}` · Board: {g['L_mm']}x{g['W_mm']} mm · "
+        f"h={g['h_mm']} mm · w={g['w_mm']} mm · er={g['er']}\n\n"
         "Install openEMS (+CSXCAD python) or meep, then run each script "
         "from this directory. Results land in sim_*/ subfolders "
         "(J dumps in ParaView, S2P sweeps, nf2ff patterns).\n",
-        encoding="utf-8")
+        encoding="utf-8",
+    )
     return cases
 
 
@@ -178,49 +243,45 @@ def generate_thermal_case(project_dir: Path) -> str:
         "Run: blockMesh; topoSet; chtMultiRegionFoam (or foamRun -solver "
         "chtMultiRegionFoam in ESI v23+)\n"
         "Alternative: Elmer StatCurrentSolver+HeatSolver, see gates/thermal_cfd.\n",
-        encoding="utf-8")
+        encoding="utf-8",
+    )
     return str(d.relative_to(project_dir))
 
 
-def _csx_plane_cavity(f0=4e9, fc=8e9) -> str:
-    """Minimal plane-pair cavity CSX XML (52x30mm 2-layer) for a resonance
-    sweep via the openEMS CLI. Ports: two lumped probes at opposite corners."""
-    def metal(name, zs, ze):
-        return (f'<Properties Type="Metal"> <Name>{name}</Name> '
-                f'<Priority>10</Priority> <Attributes> '
-                f'<{x}Start>0</{x}Start><{x}End>52</{x}End>'
-                f'<yStart>0</yStart><yEnd>30</yEnd>'
-                f'<zStart>{zs}</zStart><zEnd>{ze}</zEnd> '
-                f'</Attributes> </Properties>'.replace("<x>", "x"))
-    # simpler: build with explicit strings
+def _csx_plane_cavity(f0=4e9, fc=8e9, L_mm=52.0, W_mm=30.0, h_mm=1.6) -> str:
+    """Plane-pair cavity CSX XML parameterized by actual board dimensions."""
     def box(name, z0, z1, pr=10):
         return (f'<Properties Type="Metal"><Name>{name}</Name>'
                 f'<Priority>{pr}</Priority><Attributes>'
-                f'<xStart>0</xStart><xEnd>52</xEnd>'
-                f'<yStart>0</yEnd><yEnd>30</yEnd>'
+                f'<xStart>0</xStart><xEnd>{L_mm}</xEnd>'
+                f'<yStart>0</yStart><yEnd>{W_mm}</yEnd>'
                 f'<zStart>{z0}</zStart><zEnd>{z1}</zEnd>'
                 f'</Attributes></Properties>')
+    p2x = round(max(4.0, L_mm - 2.4), 2)
+    p2x_e = round(max(4.4, L_mm - 2.0), 2)
+    p2y = round(max(4.0, W_mm - 2.0), 2)
+    z_mid = round(h_mm / 2.0, 3)
     return f"""<CSXCAD GeometryParameter="1" CoordSystem="0">
  <Structure>
   {box('ground', 0, 0)}
-  {box('power', 1.6, 1.6)}
+  {box('power', h_mm, h_mm)}
   <Properties Type="Metal"><Name>p1</Name><Priority>5</Priority>
    <Attributes><xStart>2</xStart><xEnd>2.4</xEnd><yStart>2</yStart><yEnd>2</yEnd>
-   <zStart>0</zStart><zEnd>1.6</zEnd></Attributes></Properties>
+   <zStart>0</zStart><zEnd>{h_mm}</zEnd></Attributes></Properties>
   <Properties Type="Metal"><Name>p2</Name><Priority>5</Priority>
-   <Attributes><xStart>49.6</xStart><xEnd>50</xEnd><yStart>28</yStart><yEnd>28</yEnd>
-   <zStart>0</zStart><zEnd>1.6</zEnd></Attributes></Properties>
+   <Attributes><xStart>{p2x}</xStart><xEnd>{p2x_e}</xEnd><yStart>{p2y}</yStart><yEnd>{p2y}</yEnd>
+   <zStart>0</zStart><zEnd>{h_mm}</zEnd></Attributes></Properties>
  </Structure>
  <Excitation>
   <Properties Type="Excitation"><Name>exc1</Name><Priority>1</Priority>
    <Attributes><xStart>2</xStart><xEnd>2.4</xEnd><yStart>2</yStart><yEnd>2</yEnd>
-   <zStart>0</zStart><zEnd>1.6</zEnd><Weight>1</Weight></Attributes></Properties>
+   <zStart>0</zStart><zEnd>{h_mm}</zEnd><Weight>1</Weight></Attributes></Properties>
  </Excitation>
  <ProbeList>
   <Properties Type="Probe"><Name>pr1</Name><Priority>0</Priority>
-   <Attributes><xStart>2.2</xStart><yStart>2</yStart><zStart>0.8</zStart></Attributes></Properties>
+   <Attributes><xStart>2.2</xStart><yStart>2</yStart><zStart>{z_mid}</zStart></Attributes></Properties>
   <Properties Type="Probe"><Name>pr2</Name><Priority>0</Priority>
-   <Attributes><xStart>49.8</xStart><yStart>28</yStart><zStart>0.8</zStart></Attributes></Properties>
+   <Attributes><xStart>{round(p2x + 0.2, 2)}</xStart><yStart>{p2y}</yStart><zStart>{z_mid}</zStart></Attributes></Properties>
  </ProbeList>
  <Boundary>
   <PxMin>0</PxMin><PxMax>0</PxMax><PyMin>0</PyMin><PyMax>0</PyMax>
@@ -237,22 +298,35 @@ def _csx_plane_cavity(f0=4e9, fc=8e9) -> str:
 def run_cases(project_dir: Path, log=print) -> list[dict]:
     """CLI mode: write the plane-cavity CSX and run openEMS.exe on it."""
     import subprocess
+    import yaml
     avail = probe()
     if not avail.get("openems"):
         return []
     exe = avail.get("openems_path") or shutil.which("openEMS")
+    spec = {}
+    sf = project_dir / "spec.yaml"
+    if sf.exists():
+        spec = yaml.safe_load(sf.read_text(encoding="utf-8")) or {}
+    g = _extract_em_geometry(project_dir, spec)
     d = project_dir / "sim" / "em_cases"
     d.mkdir(parents=True, exist_ok=True)
-    (d / "plane_cavity.xml").write_text(_csx_plane_cavity(), encoding="utf-8")
+    (d / "plane_cavity.xml").write_text(
+        _csx_plane_cavity(L_mm=g["L_mm"], W_mm=g["W_mm"], h_mm=g["board_h_mm"]),
+        encoding="utf-8",
+    )
     sim = d / "sim_cavity"
-    p = subprocess.run([exe, str(d / "plane_cavity.xml"), str(sim)],
-                       capture_output=True, timeout=3600, cwd=str(d),
-                       encoding="utf-8", errors="replace")
+    p = subprocess.run(
+        [exe, str(d / "plane_cavity.xml"), str(sim)],
+        capture_output=True,
+        timeout=3600,
+        cwd=str(d),
+        encoding="utf-8",
+        errors="replace",
+    )
     ok = p.returncode == 0
     log(f"  [em] plane_cavity: rc={p.returncode}")
     results = [{"case": "plane_cavity_resonance", "status": "ok" if ok else "fail",
                 "tail": (p.stdout + p.stderr)[-200:]}]
-    # remaining binding-mode scripts stay generated for cp313 hosts
     results.append({"case": "binding_cases_generated",
                     "status": "ok" if (d / "return_current.py").exists() else "fail",
                     "tail": "python-binding cases need cp313 host"})

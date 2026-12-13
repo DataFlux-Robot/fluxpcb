@@ -21,13 +21,27 @@ def fp_bbox(fp_path: Path) -> tuple[float, float, float, float]:
     txt = fp_path.read_text(encoding="utf-8", errors="replace")
     xs, ys, r = [], [], 0.3
     for m in re.finditer(
-            r'\(\s*pad\s*"[^"]+"[^\n]*\n?\s*\(\s*at\s+([-\d.]+) ([-\d.]+)', txt):
+            r'\(\s*pad\s*"[^"]*"[^\n]*\n?\s*\(\s*at\s+([-\d.]+)\s+([-\d.]+)', txt):
         xs.append(float(m.group(1)))
         ys.append(float(m.group(2)))
-    for m in re.finditer(r'\(\s*size\s+([\d.]+) ([\d.]+)\)', txt):
+    for m in re.finditer(r'\(\s*size\s+([\d.]+)\s+([\d.]+)\)', txt):
         r = max(r, max(float(m.group(1)), float(m.group(2))) / 2)
+    # Also honour circular courtyard outlines (e.g. MountingHole_3.2mm_M3)
+    for m in re.finditer(
+            r'\(\s*fp_circle\b.*?\(\s*center\s+([-\d.]+)\s+([-\d.]+)\).*?'
+            r'\(\s*end\s+([-\d.]+)\s+([-\d.]+)\).*?\(\s*layer\s+"?[FB]\.CrtYd"?\)',
+            txt, re.S):
+        cx, cy = float(m.group(1)), float(m.group(2))
+        ex, ey = float(m.group(3)), float(m.group(4))
+        cr = math.hypot(ex - cx, ey - cy)
+        xs.extend([cx - cr, cx + cr])
+        ys.extend([cy - cr, cy + cr])
+        r = max(r, 0.0)
     if not xs:
         return (-0.5, -0.5, 0.5, 0.5)
+    # If fp_circle courtyard already expanded xs/ys beyond pad radius, avoid double-padding
+    if re.search(r'\(\s*fp_circle\b.*?\(\s*layer\s+"?[FB]\.CrtYd"?\)', txt, re.S):
+        return (min(xs), min(ys), max(xs), max(ys))
     return (min(xs) - r, min(ys) - r, max(xs) + r, max(ys) + r)
 
 

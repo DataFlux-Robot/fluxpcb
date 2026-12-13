@@ -33,7 +33,10 @@ $ flux run projects/stm32n6-px4
 
 **FluxPCB turns a sentence into a manufacturable PCB and its firmware** — and it refuses to call anything "done" until 16 machine-checkable gates agree. No gate, no glory.
 
-> **📌 状态同步（2026-11-03）**：上方 RELEASED 徽章为各演示项目的**历史快照**（2026-10-21 批次，见 [DELIVERY_STATUS](DELIVERY_STATUS.md) 的撤销与未完成项——含 drc_zero 未绿等待办）。当前主战场 **h743-fc 飞控**处于收敛中：**8 断线 / 8 间距残差 / 0 短路**，未达 RELEASED——实况见 [projects/h743-fc/DESIGN_PROGRESS.md](projects/h743-fc/DESIGN_PROGRESS.md)，里程碑与工件哈希见 [projects/h743-fc/MILESTONES.md](projects/h743-fc/MILESTONES.md)。发布判定已按复审修复：必需阶段全集+证据哈希+导出校验三者齐备才计 RELEASED（局部运行不再冒充发布）。
+> **📌 状态同步（2026-12-08）**：
+> - **H743 6 层 BGA 飞控**（[`projects/h743-fc/reports/h743-fc-jlc6l-69of69-v4.kicad_pcb`](projects/h743-fc/reports/h743-fc-jlc6l-69of69-v4.kicad_pcb)）已达成 **69/69 全连通、`cert.ok == True`（74/74 Lean 4 + Fab proven，13/13 `profile='full'` 物理领域断言 `derived`，0 unknown / 0 refuted，2.9 s 认证）**，且独立 KiCad 10 DRC **0 violations / 0 unconnected**（同步修复了 `pcb.py` 90°/270° 旋转烘焙未交换椭圆槽钻孔轴的根因缺陷）。
+> - **纯自研 PathFinder v4** 在官方 119 块 PCBWorld-Bench 上达成 **110/119（92.4%）且 119/119 零 DRC 错误、零悬空线头**（4.1 min，零 Freerouting、零 LLM）；新增多随机种子重试、多跳串联差分对与对称换层过孔对。
+> - **架构与工程完善**：统一 `flux route / certify / mfg / mcp` CLI 与 17 工具工程级 MCP Server（`flux-mcp`），`DevRouteLoop` 修复跨轮策略持久化与布线后指纹重绑定，Lean 4 与 Fab 内核支持带反焊盘孔洞的 Zone 覆铜平面提取且提速 **~60×**（178.9 s → 2.9 s），并补齐真实网表 HPWL 多目标 SA 布局器、可组合子电路块 IR + 通用 Pinmux 求解器、多架构固件生成（STM32 HAL / RP2040 / ESP-IDF）与双级 GitHub Actions CI。详情见 [`HANDOFF.md`](HANDOFF.md)。
 
 ---
 
@@ -234,11 +237,16 @@ Only **Python ≥ 3.10** is required. Everything else degrades gracefully — ab
 ```bash
 pip install -e .
 
-flux run      projects/esp32s31-mini   # full pipeline → RELEASED
+flux probe                             # detect KiCad / pcbnew / Lean 4 / ngspice
+flux route    board.kicad_pcb --spec spec.yaml   # 12-component PathFinder v4 pipeline
+flux certify  board.kicad_pcb --spec spec.yaml   # Lean 4 + Fab + full physics proof
+flux mfg      board.kicad_pcb --fab-out fab/     # real copper DFM + JLC tier advice + fab zip
+flux run      projects/esp32s31-mini   # full 6-stage pipeline
 flux report   projects/esp32s31-mini   # audit report, evidence-linked
 flux gate     projects/esp32s31-dev --only impedance_si,irdrop
 flux verify   projects/esp32s31-mini   # re-check gates, no regeneration
 flux dashboard projects                # Grounding Map UI
+flux-mcp                               # stdio JSON-RPC MCP server for AI agents
 ```
 
 | Optional tool | Unlocks |

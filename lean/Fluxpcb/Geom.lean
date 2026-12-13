@@ -129,10 +129,52 @@ def shapeTouch : Shape → Shape → Bool
   | .poly pts, .seg x1 y1 x2 y2 w => segPoly (x1, y1) (x2, y2) w pts
   | .poly p, .poly q => polyPoly p q
 
+def ptInPolyHoles (p : Pt) (outer : Array Pt) (holes : Array (Array Pt)) : Bool :=
+  ptInPoly p outer && !holes.any (fun h => ptInPoly p h)
+
+def circlePolyHoles (c : Int × Int × Int) (outer : Array Pt) (holes : Array (Array Pt)) : Bool :=
+  let (cx, cy, r) := c
+  if ptInPolyHoles (cx, cy) outer holes then true
+  else if anyEdge outer (fun a b => ptSegTouch (cx, cy) a b (2 * r)) then true
+  else holes.any (fun h => anyEdge h (fun a b => ptSegTouch (cx, cy) a b (2 * r)))
+
+def segPolyHoles (a b : Pt) (w : Int) (outer : Array Pt) (holes : Array (Array Pt)) : Bool :=
+  if ptInPolyHoles a outer holes || ptInPolyHoles b outer holes then true
+  else if anyEdge outer (fun c d => segsIntersect a b c d) then true
+  else if anyEdge outer (fun c _ => ptSegTouch c a b w) then true
+  else holes.any (fun h =>
+    anyEdge h (fun c d => segsIntersect a b c d) ||
+    anyEdge h (fun c _ => ptSegTouch c a b w))
+
+def polyPolyHoles (p outer : Array Pt) (holes : Array (Array Pt)) : Bool :=
+  if anyEdge outer (fun a b => anyEdge p (fun c d => segsIntersect a b c d)) then true
+  else if holes.any (fun h => anyEdge h (fun a b => anyEdge p (fun c d => segsIntersect a b c d))) then true
+  else if p.any (fun v => ptInPolyHoles v outer holes) then true
+  else outer.any (fun v => ptInPoly v p)
+
 def sharedLayer (a b : Item) : Bool :=
   a.layers.any (fun l => b.layers.contains l)
 
 def itemTouch (a b : Item) : Bool :=
-  a.net == b.net && sharedLayer a b && shapeTouch a.shape b.shape
+  if a.net != b.net || !sharedLayer a b then false
+  else
+    match a.shape, b.shape with
+    | .poly outer, .circle cx cy r =>
+        if a.holes.isEmpty then circlePoly (cx, cy, r) outer
+        else circlePolyHoles (cx, cy, r) outer a.holes
+    | .circle cx cy r, .poly outer =>
+        if b.holes.isEmpty then circlePoly (cx, cy, r) outer
+        else circlePolyHoles (cx, cy, r) outer b.holes
+    | .poly outer, .seg x1 y1 x2 y2 w =>
+        if a.holes.isEmpty then segPoly (x1, y1) (x2, y2) w outer
+        else segPolyHoles (x1, y1) (x2, y2) w outer a.holes
+    | .seg x1 y1 x2 y2 w, .poly outer =>
+        if b.holes.isEmpty then segPoly (x1, y1) (x2, y2) w outer
+        else segPolyHoles (x1, y1) (x2, y2) w outer b.holes
+    | .poly p, .poly q =>
+        if a.holes.isEmpty && b.holes.isEmpty then polyPoly p q
+        else if !b.holes.isEmpty then polyPolyHoles p q b.holes
+        else polyPolyHoles q p a.holes
+    | sa, sb => shapeTouch sa sb
 
 end Fluxpcb

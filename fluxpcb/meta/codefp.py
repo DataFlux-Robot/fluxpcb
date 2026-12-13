@@ -112,7 +112,7 @@ def _py_files(root: str) -> list:
 def _rel_package(path: str) -> str:
     """'fluxpcb/meta/codefp.py' for a file inside the package, else ''."""
     parts = os.path.abspath(path).replace(os.sep, '/').split('/')
-    for i in range(len(parts)):
+    for i in range(len(parts) - 1, -1, -1):
         if parts[i] == 'fluxpcb':
             return '/'.join(parts[i:])
     return ''

@@ -128,5 +128,8 @@ def normalise(findings, gate_name: str, **shared) -> list:
                          assumption=d.get('assumption') or NO_ASSUMPTION,
                          source=shared.get('source') or {},
                          board_fp=shared.get('board_fp') or '')
-        out.append(fd.as_dict())
+        row = fd.as_dict()
+        if body.get('issue'):
+            row['issue'] = str(body['issue'])
+        out.append(row)
     return out

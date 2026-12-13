@@ -32,18 +32,14 @@ def _find_ncer_module():
     if ncer_path and os.path.exists(ncer_path):
         return ncer_path
 
-    # 3. Default autorouter-bench location
-    default_path = os.path.join(
-        os.path.dirname(__file__), '..', '..', '..', '..',
-        'autorouter-bench', 'tools', 'fluxpcb_ncer.py'
-    )
-    if os.path.exists(default_path):
-        return default_path
-
-    # 4. Try absolute path as last resort
-    abs_path = 'E:/DATA/vscode/ZCODE/autorouter-bench/tools/fluxpcb_ncer.py'
-    if os.path.exists(abs_path):
-        return abs_path
+    # 3. Repository tools/ copy or sibling autorouter-bench location
+    for cand in (
+        os.path.join(os.path.dirname(__file__), '..', '..', 'tools', 'fluxpcb_ncer.py'),
+        os.path.join(os.path.dirname(__file__), '..', '..', '..', '..',
+                     'autorouter-bench', 'tools', 'fluxpcb_ncer.py'),
+    ):
+        if os.path.exists(cand):
+            return cand
 
     raise ImportError(
         "Cannot find NCERRouter implementation. "

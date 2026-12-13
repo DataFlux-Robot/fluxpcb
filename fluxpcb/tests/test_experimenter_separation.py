@@ -45,8 +45,10 @@ ALLOWED = {'fluxpcb/pipeline.py', 'fluxpcb/meta/__init__.py'}
 
 def _rel(path):
     parts = os.path.abspath(path).replace(os.sep, '/').split('/')
-    i = parts.index('fluxpcb')
-    return '/'.join(parts[i:])
+    for i in range(len(parts) - 1, -1, -1):
+        if parts[i] == 'fluxpcb':
+            return '/'.join(parts[i:])
+    return '/'.join(parts)
 
 
 def _targets(path):

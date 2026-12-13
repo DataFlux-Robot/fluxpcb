@@ -210,6 +210,20 @@
    "status": "estimate",
    "assumption": "declared battery capacity, duty cycle and minimum operating voltage; no temperature or ageing model",
    "doc": "fluxpcb/tools/power_budget.py"
+  },
+  "circuit_completeness": {
+   "rule_id": "CIRCUIT.completeness",
+   "severity": "P0",
+   "status": "confirmed",
+   "assumption": "PCB footprint pad connectivity and BOM values reflect the fabricated circuit; checks USB-C CC, passive crystals, I2C pull-ups, power decoupling, BOOT0/NRST, and CAN termination",
+   "doc": "fluxpcb/gates/circuit_audit.py"
+  },
+  "bom_pcb_consistency": {
+   "rule_id": "BOM.pcb_consistency",
+   "severity": "P0",
+   "status": "confirmed",
+   "assumption": "1:1 reference-designator and footprint parity between bom.json and canonical .kicad_pcb (excluding pure mechanical non-BOM holes/fiducials)",
+   "doc": "fluxpcb/gates/circuit_audit.py"
   }
  },
  "rules": {

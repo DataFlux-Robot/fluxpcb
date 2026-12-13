@@ -83,6 +83,8 @@ def main(argv=None):
     p_run.add_argument("--pipeline", type=Path, default=None)
     p_run.add_argument("--only", nargs="*", default=None,
                        help="只执行指定环节(如 requirements schematic)")
+    p_run.add_argument("--production", action="store_true",
+                       help="量产投板严格模式: 禁止未核实/手工LCSC料号与悬空铜皮/过孔警告")
 
     p_report = sub.add_parser("report", help="查看最近一次运行报告")
     p_report.add_argument("dir", type=Path)
@@ -97,6 +99,8 @@ def main(argv=None):
     p_ver = sub.add_parser("verify", help="仅复检门禁(对磁盘产物,不重新生成)")
     p_ver.add_argument("dir", type=Path)
     p_ver.add_argument("--pipeline", type=Path, default=None)
+    p_ver.add_argument("--production", action="store_true",
+                       help="量产投板严格模式复检")
 
     p_pages = sub.add_parser("pages", help="把证书生成本地离线每板页面(数据产物)")
     p_pages.add_argument("certs", type=Path,
@@ -121,6 +125,38 @@ def main(argv=None):
     p_dash.add_argument("--port", type=int, default=8765)
     p_dash.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
 
+    p_route = sub.add_parser("route", help="用12组件PathFinder流水线自动布线(.kicad_pcb)")
+    p_route.add_argument("board", type=Path, help=".kicad_pcb 路径")
+    p_route.add_argument("--spec", type=Path, default=None, help="spec.yaml(未指定则自动发现同目录)")
+    p_route.add_argument("--engine", choices=("pathfinder", "auto", "freerouting", "ncer"),
+                         default="pathfinder")
+    p_route.add_argument("--mode", choices=("full", "keep"), default="full")
+    p_route.add_argument("--max-iter", type=int, default=2)
+    p_route.add_argument("--pf-iters", type=int, default=18)
+    p_route.add_argument("--timeout", type=int, default=180)
+    p_route.add_argument("--allow-vippo", action="store_true")
+    p_route.add_argument("--repair", action="store_true", help="布线后执行事务性DRC修复与悬空线头修剪")
+    p_route.add_argument("-o", "--out", type=Path, default=None, help="输出 .kicad_pcb 路径")
+    p_route.add_argument("--json", action="store_true")
+
+    p_cert = sub.add_parser("certify", help="Lean 4 + Fab + 物理领域内核形式化认证")
+    p_cert.add_argument("board", type=Path, help=".kicad_pcb 路径")
+    p_cert.add_argument("--spec", type=Path, default=None, help="spec.yaml(提供时默认启用 full 领域内核)")
+    p_cert.add_argument("--profile", choices=("full", "lean+fab"), default=None)
+    p_cert.add_argument("--process", default=None, help="制造工艺档案(如 jlc)")
+    p_cert.add_argument("--assembly", action="store_true", help="同时校验封装庭院重叠与板框包含")
+    p_cert.add_argument("--schematic", type=Path, default=None, help="原理图(.kicad_sch)或网表(.net)等价证明")
+    p_cert.add_argument("-o", "--out", type=Path, default=None, help="证书输出 JSON 路径")
+
+    p_mfg = sub.add_parser("mfg", help="制造DFM自检(实测铜皮/IPC-7351/JLC降本建议/投板包)")
+    p_mfg.add_argument("board", type=Path, help=".kicad_pcb 路径")
+    p_mfg.add_argument("--spec", type=Path, default=None)
+    p_mfg.add_argument("--fab-out", type=Path, default=None, help="导出完整Gerber/钻孔/BOM/CPL/STEP投板包目录")
+    p_mfg.add_argument("--gerber-verify", action="store_true", help="对导出Gerber执行反向网表连通校验")
+    p_mfg.add_argument("--json", action="store_true")
+
+    sub.add_parser("mcp", help="启动 stdio JSON-RPC MCP 工具服务器")
+
     args = ap.parse_args(argv)
 
     if args.cmd == "init":
@@ -135,7 +171,7 @@ def main(argv=None):
         return 0
 
     if args.cmd == "new":
-        from fluxpcb.one_liner import synthesize
+        from fluxpcb.one_liner import build_project_spec, synthesize
         r = synthesize(args.sentence)
         if not r.get("ok"):
             print("[flux] clarification_needed:")
@@ -153,37 +189,8 @@ def main(argv=None):
             encoding="utf-8")
         slots = r.get("slots", {})
         fam = r["family"]
-        from fluxpcb.one_liner import FAMILIES
-        info = FAMILIES[fam]
-        size = info.get("size") or [65, 30]
         import yaml as _y
-        proj = {
-            "name": name,
-            "requirements": [{
-                "id": "FR-001", "text": args.sentence, "priority": "must",
-                "covered_by": ["bom"],
-            }],
-            "power": {"input": "USB-C 5V", "total_w": 2.0,
-                      "rails": [{"name": "3V3", "v": 3.3, "current_a": 0.4}]},
-            "interfaces": [{
-                "name": "usb", "type": "usb", "high_speed": True,
-                "connections": ["USB_DP", "USB_DM", "5V", "GND"],
-                **({"mcu": {"family": "stm32h7" if fam == "fc-full" else
-                            ("stm32n6" if slots.get("mcu") == "n6" else
-                             "stm32h7"),
-                    "pins": {"swdio": 0, "swclk": 0}}}
-                   if fam in ("fc-full", "px4-fmu") else {}),
-            }],
-            "constraints": {
-                "family": fam,
-                "size_mm": size,
-                "layers": info.get("layers") or 4,
-                "er": 4.4,
-                **({"mcu": slots["mcu"]}
-                   if slots.get("mcu") else
-                   ({"mcu": "h743"} if fam == "fc-full" else {})),
-            },
-        }
+        proj = build_project_spec(name, args.sentence, r)
         (base / "project.yaml").write_text(
             _y.safe_dump(proj, allow_unicode=True, sort_keys=False),
             encoding="utf-8")
@@ -194,7 +201,8 @@ def main(argv=None):
 
     if args.cmd == "run":
         pipeline = args.pipeline or (ROOT / "flux.yaml")
-        report = run_pipeline(args.dir, pipeline, only_stages=args.only)
+        report = run_pipeline(args.dir, pipeline, only_stages=args.only,
+                              production=bool(args.production))
         print(report.markdown())
         return 0 if report.released else 1
 
@@ -221,7 +229,7 @@ def main(argv=None):
 
     if args.cmd == "verify":
         pipeline = args.pipeline or (ROOT / "flux.yaml")
-        report = verify_only(args.dir, pipeline)
+        report = verify_only(args.dir, pipeline, production=bool(args.production))
         print(report.markdown())
         return 0 if report.released else 1
 
@@ -254,6 +262,102 @@ def main(argv=None):
         if (root / "project.yaml").exists():  # single project dir -> its parent
             root = root.parent
         serve(root, port=args.port, open_browser=not args.no_open)
+        return 0
+
+    if args.cmd == "route":
+        import yaml as _y
+        from fluxpcb.pipeline import RoutePipeline
+        spec_dict = {}
+        if args.spec and args.spec.exists():
+            spec_dict = _y.safe_load(args.spec.read_text(encoding="utf-8")) or {}
+        cfg = {
+            "engine": args.engine,
+            "pf_mode": args.mode,
+            "pf_max_iters": args.pf_iters,
+            "allow_vippo": args.allow_vippo,
+            "max_iter": args.max_iter,
+        }
+        if spec_dict:
+            cfg["spec"] = spec_dict
+        if args.out:
+            cfg["output_path"] = str(args.out)
+        pipe = RoutePipeline(config=cfg)
+        res = pipe.route(str(args.board), timeout_s=args.timeout)
+        if args.repair and "error" not in res and pipe.dev_loop is not None:
+            routed_path = str(args.out or str(args.board).replace(".kicad_pcb", "_routed.kicad_pcb"))
+            if Path(routed_path).exists():
+                res["repair"] = pipe.dev_loop.repair_board(routed_path)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=1, default=str))
+        else:
+            print(
+                f"[flux route] completion={res.get('completionPct', 0):.1f}% "
+                f"unconnected={res.get('unconnected')} vias={res.get('vias')} "
+                f"converged={res.get('dev_loop_converged')} "
+                f"verif={res.get('verification_passed')} mfg={res.get('manufacturing_passed')} "
+                f"({res.get('seconds', 0):.1f}s)"
+            )
+        return 0 if res.get("unconnected", 1) == 0 else 1
+
+    if args.cmd == "certify":
+        from fluxpcb.proof import framework, spec as spec_mod
+        spec = spec_mod.load(str(args.spec)).raw if args.spec else None
+        eff_profile = args.profile or ("full" if spec is not None else "lean+fab")
+        r = framework.certify(
+            args.board,
+            profile=eff_profile,
+            spec=spec,
+            process=args.process,
+            assembly=args.assembly,
+            schematic=str(args.schematic) if args.schematic else None,
+        )
+        if args.out:
+            framework.write(r, str(args.out))
+        print(json.dumps({
+            "ok": r["ok"],
+            "digest": r.get("digest"),
+            "profile": r.get("profile"),
+            "summary": r.get("summary"),
+            "reasons": r.get("reasons", [])[:8],
+            "unformalized": len(r.get("unformalized", [])),
+            "seconds": r.get("seconds"),
+        }, ensure_ascii=False, indent=1))
+        return 0 if r["ok"] else 3
+
+    if args.cmd == "mfg":
+        from fluxpcb.contracts import BoardDesignPlan, BoardState
+        from fluxpcb.mfg.inspector import ManufacturingInspector
+        import pcbnew
+        b = pcbnew.LoadBoard(str(args.board))
+        state = BoardState(board=b, board_path=str(args.board))
+        insp = ManufacturingInspector()
+        rep = insp.inspect(state, BoardDesignPlan())
+        out_dict = {
+            "passed": rep.passed,
+            "dfm_violations": rep.dfm_violations,
+            "ipc7351_violations": rep.ipc7351_violations,
+            "ipc2221_violations": rep.ipc2221_violations,
+            "tier_advice": getattr(insp, "last_tier_advice", None),
+        }
+        if args.fab_out:
+            out_dict["fab_package"] = insp.export_fab_package(
+                state, args.fab_out, verify_gerber=args.gerber_verify
+            )
+        if args.json:
+            print(json.dumps(out_dict, ensure_ascii=False, indent=1, default=str))
+        else:
+            print(
+                f"[flux mfg] passed={rep.passed} "
+                f"dfm={len(rep.dfm_violations)} ipc7351={len(rep.ipc7351_violations)} "
+                f"ipc2221={len(rep.ipc2221_violations)}"
+            )
+            for v in (rep.dfm_violations + rep.ipc7351_violations)[:8]:
+                print(f"  - [{v.get('severity', 'warn')}] {v.get('rule')}: {v.get('description')}")
+        return 0 if rep.passed else 2
+
+    if args.cmd == "mcp":
+        from fluxpcb.tools.mcp_server import main as mcp_main
+        mcp_main()
         return 0
     return 0
 

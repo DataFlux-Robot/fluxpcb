@@ -42,10 +42,16 @@ def serve(registry: ToolRegistry, stdin=None, stdout=None) -> None:
             continue                     # notification
         if method == 'initialize':
             send({'jsonrpc': '2.0', 'id': mid, 'result': {
-                'protocolVersion': params.get('protocolVersion', '0'),
+                'protocolVersion': params.get('protocolVersion', '2024-11-05'),
                 'capabilities': {'tools': {'listChanged': False}},
                 'serverInfo': {'name': 'fluxpcb-tools',
                                'version': registry.digest()[:8]}}})
+        elif method == 'ping':
+            send({'jsonrpc': '2.0', 'id': mid, 'result': {}})
+        elif method == 'resources/list':
+            send({'jsonrpc': '2.0', 'id': mid, 'result': {'resources': []}})
+        elif method == 'prompts/list':
+            send({'jsonrpc': '2.0', 'id': mid, 'result': {'prompts': []}})
         elif method == 'tools/list':
             send({'jsonrpc': '2.0', 'id': mid,
                   'result': {'tools': registry.mcp_tools()}})

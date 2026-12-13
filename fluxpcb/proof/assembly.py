@@ -52,15 +52,8 @@ def courtyards(board_path):
             continue
         out[ref] = poly
         sides[ref] = 'F' if fp.GetLayer() == pcbnew.F_Cu else 'B'
-    outline = []
-    try:
-        set_ = pcbnew.SHAPE_POLY_SET()
-        if b.GetBoardPolygonOutlines(set_, True) and set_.OutlineCount() > 0:
-            ch = set_.Outline(0)
-            outline = [[int(ch.CPoint(k).x), int(ch.CPoint(k).y)]
-                       for k in range(ch.PointCount())]
-    except Exception:
-        outline = []
+    from .state import _extract_outline
+    outline = _extract_outline(b)
     return out, sides, unknown, outline
 
 

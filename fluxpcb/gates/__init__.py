@@ -112,7 +112,7 @@ def spec_schema(project_dir: Path, outputs: list[str], cfg: dict) -> GateResult:
     # family must be one of the dispatchable board families — a missing or
     # unknown family silently falls into the legacy HPM carrier path
     fam = ((spec.get("constraints") or {}).get("family"))
-    KNOWN_FAMILIES = {"fc-full", "px4-fmu", "esp32s31-devboard"}
+    KNOWN_FAMILIES = {"fc-full", "px4-fmu", "esp32s31-devboard", "composable"}
     if not fam:
         findings.append({"issue": "constraints.family 缺失"
                          "(未知family会落入legacy载板路径)"})
@@ -234,6 +234,15 @@ def bom_lcsc_verified(project_dir: Path, outputs: list[str], cfg: dict) -> GateR
         return GateResult("bom_lcsc_verified", GateStatus.FAIL,
                           f"{len(fails)} 行C号无效/占位",
                           findings=fails, details=evidence)
+    if (cfg or {}).get("production") and n_manual > 0:
+        manual_refs = [ref for ref, info in per_part.items()
+                       if info.get("status") == "manual-verify"]
+        return GateResult(
+            "bom_lcsc_verified", GateStatus.FAIL,
+            f"量产模式(--production)禁止 {n_manual} 行未核实/手工LCSC料号: {manual_refs[:6]}",
+            findings=[{"ref": r, "issue": "量产模式需绑定有效已核实LCSC料号"} for r in manual_refs],
+            details=evidence,
+        )
     summary = (f"{len(bom)}行C号核实: 在线{n_online}/快照{n_snapshot}/需人工{n_manual}"
                + (" (JLC不可达,按快照)" if not network else ""))
     return GateResult("bom_lcsc_verified", GateStatus.PASS, summary, details=evidence)
@@ -311,17 +320,33 @@ def drc_zero(project_dir: Path, outputs: list[str], cfg: dict) -> GateResult:
     pcbs = board_files.gate_boards(project_dir)
     internal = pcb_dir / "drc_report.json" if pcb_dir.exists() else None
     if kicad_cli.available() and pcbs:
-        total, details = 0, {}
+        total, total_dangling, details = 0, 0, {}
         for p in pcbs:
             r = kicad_cli.drc(p, project_dir / "reports" / "drc")
             if r["status"] != "ok":
                 return GateResult("drc_zero", GateStatus.BLOCKED,
                                   f"kicad-cli DRC失败: {r.get('error', '')[:120]}")
-            details[p.name] = r["violations"]
+            details[p.name] = {
+                "violations": r["violations"],
+                "warnings": r.get("warnings", 0),
+                "dangling": r.get("dangling", 0),
+            }
             total += r["violations"]
+            total_dangling += int(r.get("dangling", 0))
         if total:
             return GateResult("drc_zero", GateStatus.FAIL, f"DRC违例 {total} 处", details=details)
-        return GateResult("drc_zero", GateStatus.PASS, "KiCad DRC 零违例", details=details)
+        if (cfg or {}).get("production") and total_dangling > 0:
+            return GateResult(
+                "drc_zero", GateStatus.FAIL,
+                f"量产模式(--production)禁止 {total_dangling} 处悬空走线/过孔警告",
+                findings=[{"issue": f"dangling copper/via warnings: {total_dangling}"}],
+                details=details,
+            )
+        return GateResult(
+            "drc_zero", GateStatus.PASS,
+            f"KiCad DRC 零违例" + (f" (悬空警告 {total_dangling} 处)" if total_dangling else " (0悬空铜皮)"),
+            details=details,
+        )
     if internal and internal.exists():
         import json
         rep = json.loads(internal.read_text(encoding="utf-8"))
@@ -526,8 +551,21 @@ def emc_precompliance(project_dir: Path, outputs: list[str], cfg: dict) -> GateR
         z_target = v * tol / rail.get("max_transient_a", 1.0)
         # effective decap network: N caps of C each, derated ESL loop inductance
         caps = rail.get("decaps", [])
+        probe_freqs = rail.get("probe_freqs_mhz", [1, 10, 100])
+        if not caps:
+            details[rail["name"]] = {
+                "z_target_ohm": round(z_target, 4),
+                "z_network_ohm": {f"{f}MHz": None for f in probe_freqs},
+                "n_decaps": 0,
+                "decap_source": rail.get("decap_source", "unknown"),
+            }
+            findings.append({
+                "rail": rail["name"],
+                "issue": f"电源轨 {rail['name']} 实测 0 颗去耦电容 (无法满足 PDN 目标阻抗 {z_target:.3f}Ω)",
+            })
+            continue
         z_vs_f = {}
-        for f in rail.get("probe_freqs_mhz", [1, 10, 100]):
+        for f in probe_freqs:
             f_hz = f * 1e6
             z_caps = 0.0
             for c in caps:
@@ -537,8 +575,12 @@ def emc_precompliance(project_dir: Path, outputs: list[str], cfg: dict) -> GateR
                 z_caps = z_cap if z_caps == 0 else (z_caps * z_cap) / (z_caps + z_cap)
             z_vs_f[f"{f}MHz"] = round(min(z_caps, 1e6), 4)
         worst = max(z_vs_f.values())
-        details[rail["name"]] = {"z_target_ohm": round(z_target, 4),
-                                 "z_network_ohm": z_vs_f, "n_decaps": len(caps)}
+        details[rail["name"]] = {
+            "z_target_ohm": round(z_target, 4),
+            "z_network_ohm": z_vs_f,
+            "n_decaps": len(caps),
+            "decap_source": rail.get("decap_source", "unknown"),
+        }
         if worst > z_target:
             findings.append({"rail": rail["name"],
                              "issue": f"PDN阻抗 {worst:.3f}Ω > 目标 {z_target:.3f}Ω"})
@@ -611,7 +653,7 @@ def firmware_spi_loopback(project_dir: Path, outputs: list[str], cfg: dict) -> G
 def _sexpr_blocks(txt: str, head: str) -> list[str]:
     """Balanced-paren extraction of every (head ...) block."""
     import re as _re
-    pat = _re.compile("\(\s*" + _re.escape(head.rstrip()) + r"(?=[\s(\"])")
+    pat = _re.compile(r"\(\s*" + _re.escape(head.rstrip()) + r"(?=[\s(\"])")
     blocks, i = [], 0
     while True:
         m = pat.search(txt, i)
@@ -1305,10 +1347,9 @@ def routing_completeness(project_dir: Path, outputs: list[str], cfg: dict) -> Ga
     import json as _json
     import shutil as _sh
     import subprocess as _sub
-    kipy = _sh.which("python")
-    _cand = Path(r"C:/Users/zhang/AppData/Local/Programs/KiCad/10.0/bin/python.exe")
-    if _cand.exists():
-        kipy = str(_cand)
+    from fluxpcb import env as _env
+    _kp = _env.kicad_python()
+    kipy = str(_kp) if _kp else (_sh.which("python") or _sh.which("python3"))
     pcbs = [p for p in board_files.gate_boards(project_dir)
      if ".ckpt" not in p.parts]   # kernel snapshots are checkpoints
     if not pcbs:
@@ -1403,6 +1444,7 @@ def fabrication_netlist(project_dir: Path, outputs: list[str],
     return GateResult("fabrication_netlist", GateStatus.PASS,
                       "铜几何网表与原理图一致(fab真值)", details=details)
 
-# the power-budget gate lives in its own module; importing it here
-# registers it with @gate at package load
+# modular gates live in their own modules; importing them here
+# registers them with @gate at package load
 from . import power as _power  # noqa: E402,F401
+from . import circuit_audit as _circuit_audit  # noqa: E402,F401

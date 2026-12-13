@@ -174,12 +174,9 @@ def run_board(board_path: str, output_path: str, timeout_s: int = 1200,
             'repaired': txn_report.committed,
             'failed': txn_report.rolled_back}
 
+        from fluxpcb.kernel.state import unconnected_count
         b = pcbnew.LoadBoard(output_path)
-        b.BuildConnectivity()
-        try:
-            unconnected = b.GetConnectivity().GetUnconnectedCount(True)
-        except TypeError:
-            unconnected = b.GetConnectivity().GetUnconnectedCount()
+        unconnected = unconnected_count(b)
         vias = sum(1 for t in b.GetTracks()
                    if type(t).__name__ == 'PCB_VIA')
     except Exception as e:
@@ -192,9 +189,9 @@ def run_board(board_path: str, output_path: str, timeout_s: int = 1200,
     # Completion vs ratsnest baseline
     try:
         import pcbnew
+        from fluxpcb.kernel.state import unconnected_count
         b0 = pcbnew.LoadBoard(board_path)
-        b0.BuildConnectivity()
-        rats = b0.GetConnectivity().GetUnconnectedCount(True)
+        rats = unconnected_count(b0)
     except Exception:
         rats = 0
 

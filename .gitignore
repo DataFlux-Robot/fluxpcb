@@ -17,3 +17,9 @@ core_out/
 ses_import.log
 ses_import.err
 tools_bin/openEMS/
+.fluxpcb_state/
+lean/.lake/
+**/freerouting.log
+**/drc_tmp*.json
+*.drc.json
+*.kicad_prl

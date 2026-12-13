@@ -32,6 +32,10 @@ structure Item where
   npth : Bool := false
   /-- Copper graphics (logos, drawing shapes): copper, but not a track. -/
   graphic : Bool := false
+  /-- Extracted filled copper zone polygon (GND/PWR planes). -/
+  zone : Bool := false
+  /-- Cutout holes (antipads / thermal reliefs) inside a poly item, nm. -/
+  holes : Array (Array (Int × Int)) := #[]
 deriving Repr, Inhabited, BEq
 
 structure State where
@@ -45,9 +49,11 @@ structure State where
       what module contracts split on, so it must be inside the digest and the
       frame: renaming a ref changes the boundary without moving any copper. -/
   footprints : List (String × Array String)
-  /-- Filled zone count: zone copper is not extracted, so a board with zones
-      cannot claim clearance/edge coverage. -/
+  /-- Copper zone count.  When `zonesExtracted` is false and `zones > 0`,
+      zone copper was not extracted and clearance/edge cannot be claimed. -/
   zones : Int := 0
+  /-- True iff all copper zones on the board were filled and extracted into `items`. -/
+  zonesExtracted : Bool := false
   /-- Board outline polygon (Edge.Cuts), nm. -/
   outline : Array (Int × Int) := #[]
   digest : String
@@ -91,6 +97,15 @@ def shapeOf (j : Json) : Except String Shape := do
       pure (.poly pts)
   | other => throw s!"unsupported shape: {other}"
 
+def ptsOf (j : Json) : Except String (Array (Int × Int)) := do
+  let ps ← Json.getArr? j
+  ps.mapM (fun p => do
+    let a ← Json.getArr? p
+    if a.size != 2 then throw "poly point needs 2 numbers"
+    let x ← Json.getInt? (a[0]!)
+    let y ← Json.getInt? (a[1]!)
+    pure (x, y))
+
 def itemOf (j : Json) : Except String Item := do
   let id ← jStr j "id"
   let net ← jStr j "net"
@@ -111,9 +126,17 @@ def itemOf (j : Json) : Except String Item := do
   let graphic ← match j.getObjVal? "graphic" with
     | .ok v => pure ((Json.getBool? v).toOption.getD false)
     | .error _ => pure false
+  let zone ← match j.getObjVal? "zone" with
+    | .ok v => pure ((Json.getBool? v).toOption.getD false)
+    | .error _ => pure false
+  let holes ← match j.getObjVal? "holes" with
+    | .ok v => do
+        let ha ← Json.getArr? v
+        ha.mapM ptsOf
+    | .error _ => pure #[]
   pure { id := id, net := net, layers := layers, shape := sh,
          drill := drill, drillY := drillY, span := span, npth := npth,
-         graphic := graphic }
+         graphic := graphic, zone := zone, holes := holes }
 
 def jsonInt (v : Json) : Int :=
   (Json.getInt? v).toOption.getD 0
@@ -145,6 +168,9 @@ def stateOf (j : Json) : Except String State := do
   let zones ← match j.getObjVal? "zones" with
     | .ok v => pure ((Json.getInt? v).toOption.getD 0)
     | .error _ => pure 0
+  let zonesExtracted ← match j.getObjVal? "zones_extracted" with
+    | .ok v => pure ((Json.getBool? v).toOption.getD false)
+    | .error _ => pure false
   let outline ← match j.getObjVal? "outline" with
     | .ok v => do
         let a ← Json.getArr? v
@@ -157,42 +183,68 @@ def stateOf (j : Json) : Except String State := do
     | .error _ => pure #[]
   let digest ← jStr j "digest"
   pure { schema, board, layers, items, rules, netPads, footprints := fps,
-         zones := zones, outline := outline, digest }
+         zones := zones, zonesExtracted := zonesExtracted, outline := outline, digest }
+
+def ptsStr (pts : Array (Int × Int)) : String :=
+  String.intercalate ";" (pts.toList.map (fun (x, y) => s!"{x},{y}"))
 
 def shapeStr : Shape → String
   | .seg x1 y1 x2 y2 w => s!"seg:{x1},{y1},{x2},{y2},{w}"
   | .circle cx cy r => s!"cir:{cx},{cy},{r}"
-  | .poly pts => "poly:" ++ String.intercalate ";" (pts.toList.map (fun (x, y) => s!"{x},{y}"))
+  | .poly pts => "poly:" ++ ptsStr pts
 
-def canonical (s : State) : String :=
-  let items := s.items.toList.mergeSort (fun a b => (compare a.id b.id).isLT)
-  let rules := s.rules.mergeSort (fun a b => (compare a.1 b.1).isLT)
-  let nets := s.netPads.mergeSort (fun a b => (compare a.1 b.1).isLT)
-  let fps := s.footprints.mergeSort (fun a b => (compare a.1 b.1).isLT)
-  String.intercalate "\n" <|
-    ["v2", s.schema, s.board, String.intercalate "," s.layers] ++
-    items.map (fun i =>
+def canonicalLines (s : State) : Array String :=
+  let items := s.items.qsort (fun a b => a.id < b.id)
+  let rules := s.rules.toArray.qsort (fun a b => a.1 < b.1)
+  let nets := s.netPads.toArray.qsort (fun a b => a.1 < b.1)
+  let fps := s.footprints.toArray.qsort (fun a b => a.1 < b.1)
+  let acc : Array String := #["v2", s.schema, s.board, String.intercalate "," s.layers]
+  let acc := items.foldl (fun a i =>
+    let line :=
       s!"i|{i.id}|{i.net}|{String.intercalate "," i.layers}|{shapeStr i.shape}" ++
       (if i.drill >= 0 then
         s!"|d={i.drill}" ++ (if i.drillY >= 0 then s!",{i.drillY}" else "")
        else "") ++
       (if i.span != "" then s!"|s={i.span}" else "") ++
       (if i.npth then "|npth" else "") ++
-      (if i.graphic then "|gr" else "")) ++
-    rules.map (fun (k, v) => s!"r|{k}={v}") ++
-    nets.map (fun (n, ids) => s!"n|{n}:{String.intercalate "," ids.toList}") ++
-    fps.map (fun (n, ids) => s!"f|{n}:{String.intercalate "," ids.toList}") ++
-    [s!"z|{s.zones}"] ++
-    (if s.outline.isEmpty then []
-     else ["o|" ++ String.intercalate ";" (s.outline.toList.map (fun (x, y) => s!"{x},{y}"))])
+      (if i.graphic then "|gr" else "") ++
+      (if i.zone then "|zn" else "") ++
+      (if !i.holes.isEmpty then
+        "|h=" ++ String.intercalate "/" (i.holes.toList.map ptsStr)
+       else "")
+    a.push line) acc
+  let acc := rules.foldl (fun a (k, v) => a.push s!"r|{k}={v}") acc
+  let acc := nets.foldl (fun a (n, ids) => a.push s!"n|{n}:{String.intercalate "," ids.toList}") acc
+  let acc := fps.foldl (fun a (n, ids) => a.push s!"f|{n}:{String.intercalate "," ids.toList}") acc
+  let acc := acc.push (s!"z|{s.zones}" ++ (if s.zonesExtracted then "|ex" else ""))
+  if s.outline.isEmpty then acc else acc.push ("o|" ++ ptsStr s.outline)
+
+def canonical (s : State) : String :=
+  String.intercalate "\n" (canonicalLines s).toList
+
+@[inline] def fnv1aStep (h : UInt64) (byte : UInt8) : UInt64 :=
+  (h ^^^ byte.toUInt64) * 1099511628211
+
+def fnv1aStr (h0 : UInt64) (s : String) : UInt64 :=
+  let b := s.toUTF8
+  let n := b.size
+  let rec go (i : Nat) (h : UInt64) : UInt64 :=
+    if i >= n then h
+    else go (i + 1) (fnv1aStep h (b.get! i))
+  go 0 h0
 
 def fnv1a (s : String) : UInt64 :=
-  let b := s.toUTF8
+  fnv1aStr 14695981039346656037 s
+
+def fnv1aLines (lines : Array String) : UInt64 :=
+  let n := lines.size
   let rec go (i : Nat) (h : UInt64) : UInt64 :=
-    if i >= b.size then h
-    else go (i + 1) ((h ^^^ (b.data[i]!).toUInt64) * 1099511628211)
+    if i >= n then h
+    else
+      let h1 := if i == 0 then h else fnv1aStep h 10
+      go (i + 1) (fnv1aStr h1 lines[i]!)
   go 0 14695981039346656037
 
-def digestOf (s : State) : String := toString (fnv1a (canonical s))
+def digestOf (s : State) : String := toString (fnv1aLines (canonicalLines s))
 
 end Fluxpcb

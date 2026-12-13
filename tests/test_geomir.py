@@ -419,10 +419,10 @@ class TestOverlapOracleExecution:
         assert geomir.count_overlaps_geom(segs, [[], []]) == 1
 
     def test_legal_near_pair_not_counted(self):
-        # 0.2mm 线, 中心距 0.35mm -> 边距 0.15mm 合法间距, 不是短路
-        # (v1 阈值 w1+w2=0.4 会把它误计为短路 — 假阳性工厂回归锁)
-        segs = [[(1, (0, 0), (10, 0), 0.2),
-                 (2, (0, 0.35), (10, 0.35), 0.2)],
+        # 0.2mm 线 (half-width=0.1mm), 中心距 0.35mm -> 边距 0.15mm 合法间距, 不是短路
+        # (extract_objects stores HALF-widths; w1+w2 = 0.20 < 0.35)
+        segs = [[(1, (0, 0), (10, 0), 0.1),
+                 (2, (0, 0.35), (10, 0.35), 0.1)],
                 []]
         assert geomir.count_overlaps_geom(segs, [[], []]) == 0
 

@@ -98,6 +98,9 @@ class DevRouteLoop:
         t0 = time.time()
         result = DevLoopResult()
         trajectory = Trajectory(board_hash=self.board_state.fingerprint.board_hash)
+        # Persistent per-net repair overrides carried across iterations
+        # (fixes the prior bug where dispatch_plans was wiped each round).
+        repair_overrides: dict[str, dict[str, Any]] = {}
 
         for i in range(max_iter):
             result.iterations = i + 1
@@ -105,10 +108,11 @@ class DevRouteLoop:
             # Step 1: Classify + order (Component 6)
             classification, tasks = self.subagents.dispatch(self.board_state, self.comm)
 
-            # Step 2: Dispatch per-net params (Component 7)
-            dispatch_plans = {}
+            # Step 2: Dispatch per-net params (Component 7) + apply persistent repairs
+            dispatch_plans: dict[str, DispatchPlan] = {}
             for task in tasks:
                 plan = self.dispatch.dispatch(task)
+                self._apply_repair_overrides(plan, repair_overrides)
                 dispatch_plans[task.net] = plan
 
             # Step 3: Route (Component 9)
@@ -117,6 +121,19 @@ class DevRouteLoop:
                 dispatch_plans,
                 self.design_plan.route_guide,
             )
+            # Keep board_state.board synchronized if router reloaded/swapped board
+            if getattr(self.router, 'board', None) is not None:
+                self.board_state.board = self.router.board
+
+            # Refresh state fingerprint AFTER routing so downstream verifiers
+            # and feedback never consume a stale pre-route fingerprint.
+            if self.comm is not None and self.board_state.board is not None:
+                try:
+                    binding = self.comm.bind_state(self.board_state.board)
+                    self.board_state.fingerprint = binding.fingerprint
+                    route_result.fingerprint = binding.fingerprint
+                except Exception:
+                    pass
 
             # Step 4: Verify (Component 10)
             verification = self.verifiers.run_all(self.board_state, self.design_plan)
@@ -128,16 +145,19 @@ class DevRouteLoop:
             try:
                 fp = getattr(self.comm.get_fingerprint(), 'board_hash', '') or ''
             except Exception:
-                fp = ''
+                fp = getattr(self.board_state.fingerprint, 'board_hash', '') or ''
             feedback_event = self.feedback.observe(
                 action={
                     'iteration': i,
                     'route': route_result,
                     'fingerprint': fp,
+                    'repair_overrides': {k: dict(v) for k, v in repair_overrides.items()},
                     'classification': {k: getattr(v, 'value', str(v))
                                        for k, v in (classification or {}).items()},
                     'plans': {net: {'planner': str(getattr(p, 'planner', '')),
                                     'rationale': getattr(p, 'rationale', ''),
+                                    'escape_strategy': getattr(p, 'escape_strategy', ''),
+                                    'track_width': getattr(p, 'track_width', 0.0),
                                     'decider': getattr(p, 'decider', {})}
                               for net, p in (dispatch_plans or {}).items()},
                     'tasks': {t.net: {'class': getattr(t.cls, 'value', ''),
@@ -158,16 +178,27 @@ class DevRouteLoop:
             result.route_result = route_result
             result.verification = verification
 
-            # Check convergence
-            if (route_result.opens == 0 and
-                    route_result.shorts == 0 and
-                    route_result.drc_errors == 0):
+            # Check convergence: BOTH geometry (opens/shorts/DRC == 0) AND
+            # no hard verification failure (unknown/skip do not falsely fail
+            # when optional external solvers are absent, but any 'fail' blocks).
+            geom_clean = (
+                route_result.opens == 0 and
+                route_result.shorts == 0 and
+                route_result.drc_errors == 0
+            )
+            has_hard_verif_fail = any(
+                getattr(vr, 'status', '') == 'fail'
+                for vr in (getattr(verification, 'results', None) or [])
+            )
+            if geom_clean and not has_hard_verif_fail:
                 result.converged = True
                 break
 
-            # Repair: rip-up and reroute failed nets
-            if self.feedback and route_result.opens > 0:
-                self._repair(route_result, tasks, dispatch_plans)
+            # Repair: persist feedback-guided overrides for the next iteration
+            if self.feedback and (not geom_clean or has_hard_verif_fail):
+                self._repair(route_result, tasks, dispatch_plans,
+                             verification=verification,
+                             repair_overrides=repair_overrides)
 
         result.trajectory = trajectory
         result.seconds = time.time() - t0
@@ -224,18 +255,64 @@ class DevRouteLoop:
                 'rounds': rep.as_dict(), 'trim': stubs,
                 'clean': after.total == 0 and after.rule_congruent}
 
+    def _apply_repair_overrides(
+        self,
+        plan: DispatchPlan,
+        repair_overrides: dict[str, dict[str, Any]],
+    ) -> None:
+        """Apply persisted repair overrides (wildcard '*' then net-specific)."""
+        for key in ('*', plan.net):
+            ov = repair_overrides.get(key)
+            if not ov:
+                continue
+            if ov.get('escape_strategy'):
+                plan.escape_strategy = ov['escape_strategy']
+            if ov.get('track_width_scale'):
+                plan.track_width = round(
+                    max(plan.track_width, plan.neck_width_mm) * float(ov['track_width_scale']),
+                    4,
+                )
+            if ov.get('max_skew_mm') and plan.max_skew_mm > 0:
+                plan.max_skew_mm = min(plan.max_skew_mm, float(ov['max_skew_mm']))
+            if ov.get('retry_seed') is not None:
+                plan.decider = dict(plan.decider or {})
+                plan.decider['retry_seed'] = int(ov['retry_seed'])
+            if ov.get('rationale_suffix'):
+                plan.rationale = f"{plan.rationale} [{ov['rationale_suffix']}]".strip()
+
     def _repair(
         self,
         route_result: RouteResult,
         tasks: list[NetTask],
         dispatch_plans: dict[str, DispatchPlan],
+        verification: Optional[VerificationReport] = None,
+        repair_overrides: Optional[dict[str, dict[str, Any]]] = None,
     ):
-        """Repair failed nets by ripping up and rerouting."""
-        # Simple repair: reroute nets with opens
-        if self.feedback:
+        """Translate routing/domain failures into persistent repair overrides."""
+        if not self.feedback:
+            return
+        try:
+            suggestions = self.feedback.suggest_repairs(
+                route_result, verification=verification
+            )
+        except TypeError:
             suggestions = self.feedback.suggest_repairs(route_result)
-            for suggestion in suggestions:
-                # Apply suggestion to dispatch plans
-                net = suggestion.get('net')
-                if net in dispatch_plans:
-                    dispatch_plans[net].escape_strategy = suggestion.get('strategy', '')
+
+        for suggestion in suggestions:
+            net = suggestion.get('net') or '*'
+            strat = suggestion.get('strategy', '')
+            if repair_overrides is not None:
+                slot = repair_overrides.setdefault(net, {})
+                if strat:
+                    slot['escape_strategy'] = strat
+                    slot['rationale_suffix'] = f"repair:{strat}"
+                if strat == 'widen_power':
+                    slot['track_width_scale'] = min(
+                        2.0, float(slot.get('track_width_scale', 1.0)) * 1.25
+                    )
+                elif strat == 'tune_meander':
+                    slot['max_skew_mm'] = 0.25
+                elif strat in ('escape_first', 'reroute_diff_pair'):
+                    slot['retry_seed'] = int(slot.get('retry_seed', 0)) + 1
+            if net in dispatch_plans and strat:
+                dispatch_plans[net].escape_strategy = strat

@@ -62,7 +62,7 @@ def _pick_family(sentence: str) -> tuple[str | None, list[str]]:
     doubts = []
     hits = []
     if re.search(r"飞控|px4|pixhawk|flight.?contr|fmu", s):
-        if re.search(r"h743|stm32h7", s):
+        if re.search(r"h743|h750|h723|stm32h7|(?<![a-z0-9])h7(?![a-z0-9])", s):
             hits.append(("fc-full", "h743飞控全外设族"))
         else:
             hits.append(("px4-fmu", "px4-fmu族"))
@@ -103,10 +103,12 @@ def synthesize(sentence: str) -> dict:
         sl = sentence.lower()
         if re.search(r"n657|(?<![a-z0-9])n6(?![a-z0-9])", sl):
             slots["mcu"] = "n6"
-        elif re.search(r"h743", sl):
+        elif re.search(r"h743|h750|h723|stm32h7|(?<![a-z0-9])h7(?![a-z0-9])", sl):
             slots["mcu"] = "h743"
         if "mcu" not in slots:
             doubts.append("mcu: " + "/".join(needs_mcu) + "?")
+    elif fam == "fc-full":
+        slots["mcu"] = "h743"
     if fam is None or doubts:
         out["clarification_needed"] = doubts
         out["candidates"] = list(FAMILIES)
@@ -115,6 +117,183 @@ def synthesize(sentence: str) -> dict:
     out.update({"ok": True, "family": fam, "slots": slots})
     out["requirements_md"] = _requirements_md(fam, slots, sentence)
     return out
+
+
+def build_project_spec(name: str, sentence: str, synth: dict) -> dict:
+    """Build a complete, domain-rich project.yaml dict for a synthesized family.
+
+    Ensures impedance targets, differential pairs, power rail source/sink refs,
+    and MCU pin stubs are populated so all 6 pipeline stages, PathFinder v4
+    constraint lowering, and formal domain certification work out of the box.
+    """
+    fam = synth["family"]
+    slots = synth.get("slots") or {}
+    info = FAMILIES[fam]
+    size = list(info.get("size") or [65, 30])
+    layers = int(info.get("layers") or 4)
+    cx, cy = round(size[0] * 0.5, 1), round(size[1] * 0.5, 1)
+
+    if fam == "fc-full":
+        power = {
+            "input": "USB-C 5V",
+            "total_w": 2.5,
+            "rails": [
+                {
+                    "name": "3V3",
+                    "v": 3.3,
+                    "source_ref": "U7",
+                    "sink_refs": ["U1"],
+                    "current_a": 0.5,
+                    "max_drop_pct": 3.0,
+                    "sinks": [{"x": cx, "y": cy, "weight": 1.0}],
+                },
+                {
+                    "name": "5V",
+                    "v": 5.0,
+                    "source_ref": "D2",
+                    "sink_refs": ["U7"],
+                    "current_a": 0.5,
+                    "max_drop_pct": 3.0,
+                    "sinks": [{"x": round(size[0] * 0.3, 1), "y": round(size[1] * 0.3, 1), "weight": 1.0}],
+                },
+            ],
+        }
+        interfaces = [
+            {
+                "name": "usb",
+                "type": "usb",
+                "high_speed": True,
+                "differential": True,
+                "impedance_ohm": 90,
+                "style": "microstrip",
+                "h_mm": 0.21,
+                "s_mm": 0.2,
+                "tolerance_pct": 15,
+                "connections": ["USB_DP", "USB_DM", "5V", "GND"],
+                "mcu": {
+                    "family": "stm32h7",
+                    "pins": {"swdio": 0, "swclk": 0, "led": 0, "boot": 0, "can_tx": 0},
+                },
+            },
+            {
+                "name": "can1",
+                "type": "can",
+                "differential": True,
+                "impedance_ohm": 120,
+                "style": "microstrip",
+                "h_mm": 0.21,
+                "s_mm": 0.2,
+                "tolerance_pct": 15,
+                "connections": ["CAN1_H", "CAN1_L"],
+            },
+            {
+                "name": "can2",
+                "type": "can",
+                "differential": True,
+                "impedance_ohm": 120,
+                "style": "microstrip",
+                "h_mm": 0.21,
+                "s_mm": 0.2,
+                "tolerance_pct": 15,
+                "connections": ["CAN2_H", "CAN2_L"],
+            },
+        ]
+        mcu_tag = "h743"
+    elif fam == "px4-fmu":
+        mcu_tag = slots.get("mcu") or "h743"
+        mcu_fam = "stm32n6" if mcu_tag == "n6" else "stm32h7"
+        power = {
+            "input": "USB-C 5V",
+            "total_w": 2.5,
+            "rails": [
+                {
+                    "name": "3V3",
+                    "v": 3.3,
+                    "source_ref": "U7",
+                    "sink_refs": ["U1"],
+                    "current_a": 0.5,
+                    "max_drop_pct": 3.0,
+                    "sinks": [{"x": cx, "y": cy, "weight": 1.0}],
+                },
+            ],
+        }
+        interfaces = [
+            {
+                "name": "usb",
+                "type": "usb",
+                "high_speed": True,
+                "differential": True,
+                "impedance_ohm": 90,
+                "style": "microstrip",
+                "h_mm": 0.21,
+                "s_mm": 0.2,
+                "tolerance_pct": 15,
+                "connections": ["USB_DP", "USB_DM", "5V", "GND"],
+                "mcu": {
+                    "family": mcu_fam,
+                    "pins": {"swdio": 0, "swclk": 0},
+                },
+            },
+        ]
+    else:
+        mcu_tag = None
+        power = {
+            "input": "USB-C 5V",
+            "total_w": 2.0,
+            "rails": [
+                {
+                    "name": "3V3",
+                    "v": 3.3,
+                    "current_a": 0.4,
+                    "max_drop_pct": 3.0,
+                    "sinks": [{"x": cx, "y": cy, "weight": 1.0}],
+                },
+            ],
+        }
+        interfaces = [
+            {
+                "name": "usb",
+                "type": "usb",
+                "high_speed": True,
+                "differential": True,
+                "impedance_ohm": 90,
+                "style": "microstrip",
+                "h_mm": 0.21,
+                "s_mm": 0.2,
+                "tolerance_pct": 15,
+                "connections": ["USB_DP", "USB_DM", "5V", "GND"],
+                "mcu": {
+                    "family": "esp32s31",
+                    "pins": {
+                        "spi_mosi": "GPIO11",
+                        "spi_miso": "GPIO13",
+                        "spi_sck": "GPIO12",
+                        "spi_cs": "GPIO10",
+                    },
+                },
+            },
+        ]
+
+    constraints = {
+        "family": fam,
+        "size_mm": size,
+        "layers": layers,
+        "er": 4.4,
+    }
+    if mcu_tag:
+        constraints["mcu"] = mcu_tag
+    return {
+        "name": name,
+        "requirements": [{
+            "id": "FR-001",
+            "text": sentence,
+            "priority": "must",
+            "covered_by": ["bom", "schematic", "pcb"],
+        }],
+        "power": power,
+        "interfaces": interfaces,
+        "constraints": constraints,
+    }
 
 
 def _requirements_md(fam: str, slots: dict, sentence: str) -> str:

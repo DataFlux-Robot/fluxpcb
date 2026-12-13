@@ -1,13 +1,25 @@
 import Fluxpcb.Claim
 import Fluxpcb.Geom
 import Std.Data.HashSet
+import Std.Data.HashMap
 
 namespace Fluxpcb
 
-def itemById (s : State) (id : String) : Option Item :=
-  s.items.find? (fun i => i.id == id)
+abbrev ItemMap := Std.HashMap String Item
+
+def buildItemMap (s : State) : ItemMap :=
+  s.items.foldl (fun acc i => acc.insert i.id i) (∅ : ItemMap)
+
+def itemById (imap : ItemMap) (id : String) : Option Item :=
+  imap.get? id
+
+def buildAdj (edges : Array (String × String)) : Std.HashMap String (List String) :=
+  edges.foldl (fun acc (a, b) =>
+    let acc := acc.insert a (b :: acc.getD a [])
+    acc.insert b (a :: acc.getD b [])) (∅ : Std.HashMap String (List String))
 
 partial def bfs (edges : Array (String × String)) (start : String) : Std.HashSet String :=
+  let adj := buildAdj edges
   let rec go (frontier : List String) (seen : Std.HashSet String) : Std.HashSet String :=
     match frontier with
     | [] => seen
@@ -15,22 +27,21 @@ partial def bfs (edges : Array (String × String)) (start : String) : Std.HashSe
       if seen.contains x then go xs seen
       else
         let seen := seen.insert x
-        let nb := edges.foldl (fun acc (a, b) =>
-          if a == x then b :: acc else if b == x then a :: acc else acc) []
+        let nb := adj.getD x []
         go (nb ++ xs) seen
   go [start] (∅ : Std.HashSet String)
 
 /-- `none` = every edge checks; `some why` = a malformed edge. -/
-def checkEdges (s : State) (c : Claim) (cert : Cert) : Option String :=
+def checkEdges (imap : ItemMap) (c : Claim) (cert : Cert) : Option String :=
   cert.edges.findSome? (fun (a, b) =>
-    match itemById s a, itemById s b with
+    match itemById imap a, itemById imap b with
     | some ia, some ib =>
         if ia.net == c.net && ib.net == c.net && itemTouch ia ib then none
         else some s!"edge {a}-{b}: not touching copper of net {c.net}"
     | _, _ => some s!"edge {a}-{b}: unknown item")
 
 /-- Pads the certificate's tree does not reach. -/
-def missingPads (s : State) (c : Claim) (cert : Cert) : Array String :=
+def missingPads (c : Claim) (cert : Cert) : Array String :=
   if c.pads.isEmpty then #[]
   else
     let seen := bfs cert.edges (c.pads[0]!)
@@ -55,16 +66,16 @@ def checkNetlist (s : State) (c : Claim) : Option String :=
     | none => some "extra nets on the board"
 
 /-- Status of one claim: proven / refuted / invalid / unknown / foreign. -/
-def statusOf (s : State) (c : Claim) (cert? : Option Cert) : String × String :=
+def statusOf (s : State) (imap : ItemMap) (c : Claim) (cert? : Option Cert) : String × String :=
   match c.pred with
   | "connected" =>
       match cert? with
       | none => ("unknown", "no certificate (search produced no witness)")
       | some cert =>
-          match checkEdges s c cert with
+          match checkEdges imap c cert with
           | some w => ("invalid", w)
           | none =>
-              let missing := missingPads s c cert
+              let missing := missingPads c cert
               if missing.isEmpty then ("proven", "")
               else ("unknown", s!"pads not reached: {String.intercalate "," missing.toList}")
   | "netlist" =>
@@ -73,7 +84,7 @@ def statusOf (s : State) (c : Claim) (cert? : Option Cert) : String × String :=
       | some w => ("refuted", w)
   | "pads" =>
       let missing := c.pads.filter (fun p =>
-        match itemById s p with
+        match itemById imap p with
         | some i => i.net != c.net
         | none => true)
       if missing.isEmpty then ("proven", "")

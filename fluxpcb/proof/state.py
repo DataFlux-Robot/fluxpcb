@@ -99,6 +99,10 @@ def process_rules(profile='jlc-1oz-2to4l-2026-11-25'):
     return out
 
 
+def _pts_str(pts):
+    return ";".join(f"{x},{y}" for x, y in pts)
+
+
 def shape_str(sh):
     k = sh['kind']
     if k == 'seg':
@@ -106,7 +110,7 @@ def shape_str(sh):
     if k == 'circle':
         return f"cir:{sh['cx']},{sh['cy']},{sh['r']}"
     if k == 'poly':
-        return "poly:" + ";".join(f"{x},{y}" for x, y in sh['pts'])
+        return "poly:" + _pts_str(sh['pts'])
     raise ValueError(f'shape {k}')
 
 
@@ -122,6 +126,11 @@ def item_line(i):
         line += "|npth"
     if i.get('graphic'):
         line += "|gr"
+    if i.get('zone'):
+        line += "|zn"
+    holes = i.get('holes') or []
+    if holes:
+        line += "|h=" + "/".join(_pts_str(h) for h in holes)
     return line
 
 
@@ -135,10 +144,13 @@ def canonical(st):
     lines += [f"r|{k}={v}" for k, v in rules]
     lines += [f"n|{n}:{','.join(ids)}" for n, ids in nets]
     lines += [f"f|{r}:{','.join(ids)}" for r, ids in fps]
-    lines += [f"z|{st.get('zones', 0)}"]
+    z_line = f"z|{st.get('zones', 0)}"
+    if st.get('zones_extracted'):
+        z_line += "|ex"
+    lines += [z_line]
     ol = st.get('outline') or []
     if ol:
-        lines += ['o|' + ';'.join(f"{x},{y}" for x, y in ol)]
+        lines += ['o|' + _pts_str(ol)]
     return '\n'.join(lines)
 
 
@@ -418,15 +430,70 @@ def extract(board_path, rules=None):
     _graphics(b.GetDrawings())
     for fp in b.GetFootprints():
         _graphics(fp.GraphicalItems(), str(fp.GetReference()))
-    outline = []
+
+    # Extract filled copper zone polygons (outer contours + antipad cutout holes)
+    # so formal clearance/edge/connectivity proofs cover boards with solid planes.
+    copper_zones = []
     try:
-        poly = pcbnew.SHAPE_POLY_SET()
-        if b.GetBoardPolygonOutlines(poly, True) and poly.OutlineCount() > 0:
-            ch = poly.Outline(0)
-            outline = [[int(ch.CPoint(k).x), int(ch.CPoint(k).y)]
-                       for k in range(ch.PointCount())]
+        for z in b.Zones():
+            if hasattr(z, 'GetIsRuleArea') and z.GetIsRuleArea():
+                continue
+            z_lids = [l for l in lids if z.IsOnLayer(l)]
+            if z_lids:
+                copper_zones.append((z, z_lids))
     except Exception:
-        outline = []
+        copper_zones = []
+
+    zones_extracted = False
+    if copper_zones:
+        all_filled = True
+        for z_idx, (z, z_lids) in enumerate(copper_zones):
+            z_uid = _uuid(z) or f'z{z_idx}'
+            nc = z.GetNetCode()
+            nm = b.FindNet(nc) if nc else None
+            z_net = nm.GetNetname() if nm else f'~{z_uid}'
+            if not z_net:
+                z_net = f'~{z_uid}'
+            got_poly = False
+            for zlid in z_lids:
+                lname = key_of.get(zlid, b.GetLayerName(zlid))
+                try:
+                    pset = z.GetFilledPolysList(zlid)
+                except TypeError:
+                    pset = z.GetFilledPolysList()
+                except Exception:
+                    continue
+                if pset is None or pset.OutlineCount() == 0:
+                    continue
+                got_poly = True
+                for oi in range(pset.OutlineCount()):
+                    ch = pset.Outline(oi)
+                    pts = [[int(ch.CPoint(k).x), int(ch.CPoint(k).y)]
+                           for k in range(ch.PointCount())]
+                    if len(pts) < 3:
+                        continue
+                    holes = []
+                    for hi in range(pset.HoleCount(oi)):
+                        hch = pset.Hole(oi, hi)
+                        hpts = [[int(hch.CPoint(k).x), int(hch.CPoint(k).y)]
+                                for k in range(hch.PointCount())]
+                        if len(hpts) >= 3:
+                            holes.append(hpts)
+                    zit = {
+                        'id': f'zone:{z_uid}:{zlid}:{oi}',
+                        'net': z_net,
+                        'layers': [lname],
+                        'shape': {'kind': 'poly', 'pts': pts},
+                        'zone': True,
+                    }
+                    if holes:
+                        zit['holes'] = holes
+                    items.append(zit)
+            if not got_poly:
+                all_filled = False
+        zones_extracted = all_filled
+
+    outline = _extract_outline(b)
     from collections import Counter as _C
     dup = [k for k, n in _C(i['id'] for i in items).items() if n > 1]
     if dup:
@@ -438,8 +505,48 @@ def extract(board_path, rules=None):
           'items': items, 'rules': dict(rules or {}),
           'netPads': {n: sorted(v) for n, v in sorted(net_pads.items())},
           'footprints': {r: sorted(v) for r, v in sorted(footprints.items())},
-          'zones': int(b.GetAreaCount()), 'outline': outline}
+          'zones': len(copper_zones) if copper_zones else int(b.GetAreaCount()),
+          'outline': outline}
+    if zones_extracted:
+        st['zones_extracted'] = True
     return freeze(st)
+
+
+def _extract_outline(b):
+    """Extract board Edge.Cuts outline polygon (nm), handling both polygonized
+    outlines and single gr_rect Edge.Cuts drawings cleanly."""
+    import pcbnew
+    try:
+        poly = pcbnew.SHAPE_POLY_SET()
+        if b.GetBoardPolygonOutlines(poly, True) and poly.OutlineCount() > 0:
+            ch = poly.Outline(0)
+            pts = [[int(ch.CPoint(k).x), int(ch.CPoint(k).y)]
+                   for k in range(ch.PointCount())]
+            if len(pts) >= 3:
+                return pts
+    except Exception:
+        pass
+    # Fallback: single gr_rect or bounding box of Edge.Cuts drawings
+    try:
+        xs, ys = [], []
+        for d in b.GetDrawings():
+            if d.GetLayer() != pcbnew.Edge_Cuts:
+                continue
+            if hasattr(d, 'GetShape') and d.GetShape() == pcbnew.SHAPE_T_RECT:
+                s, e = d.GetStart(), d.GetEnd()
+                x0, x1 = sorted((int(s.x), int(e.x)))
+                y0, y1 = sorted((int(s.y), int(e.y)))
+                if x1 > x0 and y1 > y0:
+                    return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+            bb = d.GetBoundingBox()
+            xs.extend((int(bb.GetLeft()), int(bb.GetRight())))
+            ys.extend((int(bb.GetTop()), int(bb.GetBottom())))
+        if xs and ys and max(xs) > min(xs) and max(ys) > min(ys):
+            return [[min(xs), min(ys)], [max(xs), min(ys)],
+                    [max(xs), max(ys)], [min(xs), max(ys)]]
+    except Exception:
+        pass
+    return []
 
 
 def from_dict(d):

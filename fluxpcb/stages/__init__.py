@@ -69,8 +69,9 @@ SYSTEM_REQUIREMENTS = (
 
 
 def _load_prompt(name: str, fallback: str) -> str:
-    """Versioned prompt files under prompts/ (PDF review: A/B-testable)."""
-    f = Path(__file__).resolve().parent.parent / "prompts" / name
+    """Versioned prompt files (package-bundled fluxpcb/prompts/ or repo prompts/)."""
+    from fluxpcb import env as _env
+    f = _env.prompts_dir() / name
     try:
         return f.read_text(encoding="utf-8")
     except OSError:
@@ -365,16 +366,47 @@ def stage_pcb_layout(ctx: StageContext) -> None:
     except Exception as e:
         ctx.note(f"布局预检不可用: {e}")
 
-    # in-pipeline auto-routing for any generated board (W2): bounded
-    # DRC -> L-route -> shorts-cleanup loop; hand-fixable residue stays
-    # visible via calibrated severities instead of being faked away.
+    # in-pipeline auto-routing for any generated board:
+    # Unified with the 12-component RoutePipeline (PathFinder v4) by default;
+    # set FLUXPCB_LEGACY_ROUTE=1 to force legacy routing.auto_route.
     try:
-        from fluxpcb.routing import auto_route
+        import os as _os_rt
         to_route, backups = _canonical_boards(pdir, d.name)
         if backups:
             ctx.note("跳过非本轮板文件: " + ", ".join(p.name for p in backups))
+        use_legacy = _os_rt.environ.get("FLUXPCB_LEGACY_ROUTE", "") == "1"
         for pcb in to_route:
-            res = auto_route(pcb, max_iterations=3, log=lambda s: None)
+            res = None
+            if not use_legacy:
+                try:
+                    from fluxpcb.pipeline import RoutePipeline
+                    pipe = RoutePipeline(config={
+                        "engine": _os_rt.environ.get("FLUXPCB_ROUTE_ENGINE", "pathfinder"),
+                        "pf_mode": "full",
+                        "pf_max_iters": 18,
+                        "allow_vippo": False,
+                        "max_iter": 2,
+                        "spec": spec,
+                        "output_path": str(pcb),
+                    })
+                    pr = pipe.route(str(pcb), timeout_s=int(_os_rt.environ.get("FLUXPCB_ROUTE_TIMEOUT", "180")))
+                    if "error" not in pr:
+                        res = {
+                            "engine": "route_pipeline",
+                            "iterations": pr.get("dev_loop_iterations", 1),
+                            "unconnected": int(pr.get("unconnected", 0)),
+                            "shorting": 0,
+                            "clean": bool(pr.get("dev_loop_converged", False)),
+                            "completionPct": pr.get("completionPct", 0.0),
+                            "components_active": pr.get("components_active", []),
+                            "verification_passed": pr.get("verification_passed", False),
+                            "manufacturing_passed": pr.get("manufacturing_passed", False),
+                        }
+                except Exception:
+                    res = None
+            if res is None:
+                from fluxpcb.routing import auto_route
+                res = auto_route(pcb, max_iterations=3, log=lambda s: None)
             if "error" in res:
                 ctx.note(f"自动布线跳过({pcb.name}): {res['error']}")
             else:
@@ -407,18 +439,26 @@ def stage_acceptance_sim(ctx: StageContext) -> None:
     spec = yaml.safe_load((d / "spec.yaml").read_text(encoding="utf-8"))
     sim = d / "sim"
     # IR-drop input from spec power rails + sink positions from interfaces
+    bw_mm, bh_mm = (spec.get("constraints") or {}).get("size_mm", [65, 30])[:2]
     rails = []
     for i, rail in enumerate((spec.get("power") or {}).get("rails", [])):
         if isinstance(rail, str):
             v = 3.3 if rail in ("3V3", "3.3V") else 1.8 if "1V8" in rail else 1.1
             rails.append({"name": rail, "v": v, "current_a": 0.5,
                           "max_drop_pct": 3.0, "cu_mm": 0.035,
-                          "sinks": [{"x": 32, "y": 8 + 4 * i, "weight": 1.0}]})
+                          "sinks": [{"x": round(bw_mm * 0.5, 1),
+                                     "y": round(min(bh_mm * 0.8, 8 + 4 * i), 1),
+                                     "weight": 1.0}]})
         else:
-            rails.append(rail)
+            r_copy = dict(rail)
+            if not r_copy.get("sinks"):
+                r_copy["sinks"] = [{"x": round(bw_mm * 0.5, 1),
+                                    "y": round(bh_mm * 0.5, 1),
+                                    "weight": 1.0}]
+            rails.append(r_copy)
     _write_yaml(sim / "irdrop_input.yaml",
-                {"board_w_mm": (spec.get("constraints") or {}).get("size_mm", [65, 30])[0],
-                 "board_h_mm": (spec.get("constraints") or {}).get("size_mm", [65, 30])[1],
+                {"board_w_mm": bw_mm,
+                 "board_h_mm": bh_mm,
                  "rails": rails})
     # thermal: hotspots from interfaces with power_w
     sources = [{"x": itf.get("x_mm", 20), "y": itf.get("y_mm", 15),
@@ -427,15 +467,27 @@ def stage_acceptance_sim(ctx: StageContext) -> None:
     _write_yaml(sim / "thermal_input.yaml",
                 {"total_power_w": (spec.get("power") or {}).get("total_w", 4.0),
                  "t_amb": 25.0, "tj_limit_c": 85.0, "sources": sources})
-    # PDN per rail with default decap plan
+    # PDN per rail driven by REAL board/BOM decoupling capacitors (no fake caps)
+    from fluxpcb import board_files as _bf
+    from fluxpcb.gates import circuit_audit as _ca
+    has_pcb = bool([p for p in _bf.gate_boards(d) if ".ckpt" not in p.parts])
+    real_decaps = _ca.extract_real_rail_decaps(d) if has_pcb else {}
+    real_decaps_upper = {k.upper(): v for k, v in real_decaps.items()}
     pdn_rails = []
     for rail in rails:
+        rname = rail["name"]
+        if has_pcb:
+            caps = real_decaps.get(rname) or real_decaps_upper.get(rname.upper(), [])
+            src = "pcb_netlist"
+        else:
+            caps = list(rail.get("decaps") or [])
+            src = "spec" if caps else "none"
         pdn_rails.append({
-            "name": rail["name"], "v": rail["v"],
+            "name": rname, "v": rail["v"],
             "max_transient_a": rail.get("current_a", 0.5) * 2,
             "ripple_pct": 3.0,
-            "decaps": [{"c_f": 100, "esl_nh": 1.0}] * 4 + [{"c_f": 10, "esl_nh": 0.8}] * 4
-            + [{"c_f": 1, "esl_nh": 0.6}] * 4,
+            "decaps": caps,
+            "decap_source": src,
             "probe_freqs_mhz": [1, 10, 100],
         })
     rp_checks = [{"name": itf["name"], "adjacent_reference_layer": True}

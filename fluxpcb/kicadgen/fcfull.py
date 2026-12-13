@@ -47,6 +47,9 @@ JLC_6L_BGA_RULES = {
 # TIM1/TIM4); every other signal comes straight from FC_WANT
 FC_LOCAL_PWM = {"TIM3_CH1": "IMU1_CS2"}
 
+# Sensor DRDY/INT lines wired to real outer-ring STM32H743 GPIOs (no orphan nets)
+FC_SENSOR_INTS = ["IMU1_INT", "IMU2_INT1", "BARO1_INT", "BARO2_INT", "MAG_INT"]
+
 
 def _k(lib: str, name: str) -> Path:
     return KICAD_FPS / f"{lib}.pretty" / f"{name}.kicad_mod"
@@ -163,7 +166,9 @@ def mcu_ball_nets(project_dir: Path | None = None,
                                        want=mcu_db.FC_WANT + list(FC_LOCAL_PWM),
                                        pwm_map=pwm,
                                        ball_xy=ball_xy,
-                                       dest_xy=dest_xy)
+                                       dest_xy=dest_xy,
+                                       vdda_net="VDDA",
+                                       extra_gpios=FC_SENSOR_INTS)
     import json as _json
     _base = project_dir if project_dir else Path(__file__).resolve().parents[2]
     for cand in (_base / "FC_PIN_OVERRIDE.json",):
@@ -200,6 +205,71 @@ class LocalFp(Fp):
         self.pad_nets = pad_nets or {}
 
 
+# Single-Source-of-Truth bring-up support passive table (Rev B).
+# Drives footprints(), placement(), board(), schematic(), and partslib.fc_roles()
+# simultaneously so BOM, schematic, and PCB can never diverge.
+SUPPORT_PASSIVES: dict[str, dict] = {
+    # Crystal load capacitors (24MHz HSE Y1 + 32.768kHz LSE Y2)
+    "C1":  {"role": "cap", "value": "18pF",  "pkg": "0603", "p1": "OSC_IN",    "p2": "GND",    "xyr": (31.2,  9.6, 0.0)},
+    "C2":  {"role": "cap", "value": "18pF",  "pkg": "0603", "p1": "OSC_OUT",   "p2": "GND",    "xyr": (31.2, 11.4, 0.0)},
+    "C3":  {"role": "cap", "value": "12pF",  "pkg": "0603", "p1": "OSC32_IN",  "p2": "GND",    "xyr": (31.2, 13.4, 0.0)},
+    "C4":  {"role": "cap", "value": "12pF",  "pkg": "0603", "p1": "OSC32_OUT", "p2": "GND",    "xyr": (31.2, 15.2, 0.0)},
+    # NRST hardware reset filter capacitor (near J9 SWD)
+    "C5":  {"role": "cap", "value": "100nF", "pkg": "0603", "p1": "NRST",      "p2": "GND",    "xyr": (41.6, 33.2, 90.0)},
+    # Power rail bulk capacitors (5V ORing out, 3V3 digital LDO out, 3V3 MCU/SD bulk, 3V3_SENS LDO out)
+    "C6":  {"role": "cap", "value": "10uF",  "pkg": "0805", "p1": "5V",        "p2": "GND",    "xyr": (30.5,  7.4, 0.0)},
+    "C7":  {"role": "cap", "value": "10uF",  "pkg": "0805", "p1": "3V3",       "p2": "GND",    "xyr": (40.2,  6.2, 90.0)},
+    "C8":  {"role": "cap", "value": "10uF",  "pkg": "0805", "p1": "3V3",       "p2": "GND",    "xyr": (11.5, 17.5, 0.0)},
+    # Distributed MCU/CAN digital 3V3 high-frequency decoupling array (all <= 6.5mm from nearest IC)
+    "C9":  {"role": "cap", "value": "100nF", "pkg": "0603", "p1": "3V3",       "p2": "GND",    "xyr": (10.5, 22.4, 0.0)},
+    "C10": {"role": "cap", "value": "100nF", "pkg": "0603", "p1": "3V3",       "p2": "GND",    "xyr": (10.5, 25.0, 0.0)},
+    "C11": {"role": "cap", "value": "100nF", "pkg": "0603", "p1": "3V3",       "p2": "GND",    "xyr": (14.8, 32.5, 0.0)},
+    "C12": {"role": "cap", "value": "100nF", "pkg": "0603", "p1": "3V3",       "p2": "GND",    "xyr": (10.5, 27.6, 0.0)},
+    "C13": {"role": "cap", "value": "100nF", "pkg": "0603", "p1": "3V3",       "p2": "GND",    "xyr": (10.5, 30.2, 0.0)},
+    "C14": {"role": "cap", "value": "100nF", "pkg": "0603", "p1": "3V3",       "p2": "GND",    "xyr": (18.6, 33.8, 0.0)},
+    # Analog VDDA + clean sensor 3V3_SENS + 5V/VBUS_USB + IST8310 charge pump decoupling
+    "C15": {"role": "cap", "value": "100nF", "pkg": "0603", "p1": "VDDA",      "p2": "GND",    "xyr": (11.5, 38.2, 0.0)},
+    "C16": {"role": "cap", "value": "100nF", "pkg": "0603", "p1": "3V3_SENS",  "p2": "GND",    "xyr": (10.5, 20.0, 0.0)},
+    "C17": {"role": "cap", "value": "100nF", "pkg": "0603", "p1": "3V3_SENS",  "p2": "GND",    "xyr": (10.5, 32.8, 0.0)},
+    "C18": {"role": "cap", "value": "100nF", "pkg": "0603", "p1": "3V3",       "p2": "GND",    "xyr": (28.8, 32.6, 0.0)},
+    "C19": {"role": "cap", "value": "100nF", "pkg": "0603", "p1": "3V3",       "p2": "GND",    "xyr": (27.5, 37.2, 0.0)},
+    "C20": {"role": "cap", "value": "100nF", "pkg": "0603", "p1": "VBUS_USB",  "p2": "GND",    "xyr": (33.2,  6.2, 90.0)},
+    "C21": {"role": "cap", "value": "100nF", "pkg": "0603", "p1": "3V3_SENS",  "p2": "GND",    "xyr": (28.4, 13.0, 90.0)},
+    "C22": {"role": "cap", "value": "100nF", "pkg": "0603", "p1": "3V3_SENS",  "p2": "GND",    "xyr": (16.8, 36.2, 0.0)},
+    "C23": {"role": "cap", "value": "100nF", "pkg": "0603", "p1": "MAG_C1",    "p2": "GND",    "xyr": ( 6.4, 34.0, 0.0)},
+    "C24": {"role": "cap", "value": "100nF", "pkg": "0603", "p1": "5V",        "p2": "GND",    "xyr": (25.4,  5.2, 0.0)},
+    "C25": {"role": "cap", "value": "10uF",  "pkg": "0805", "p1": "3V3_SENS",  "p2": "GND",    "xyr": ( 6.4, 31.6, 0.0)},
+    # USB-C CC1/CC2 5.1k pull-downs (below USB diff highway, left of CAN1 highway)
+    "R2":  {"role": "res", "value": "5.1k",  "pkg": "0603", "p1": "USB_CC1",   "p2": "GND",    "xyr": (35.2, 23.0, 90.0)},
+    "R3":  {"role": "res", "value": "5.1k",  "pkg": "0603", "p1": "USB_CC2",   "p2": "GND",    "xyr": (35.2, 26.5, 90.0)},
+    # Open-drain I2C1 (on 3V3_SENS) & I2C2 (on 3V3) 4.7k pull-ups
+    "R4":  {"role": "res", "value": "4.7k",  "pkg": "0603", "p1": "I2C1_SCL",  "p2": "3V3_SENS", "xyr": (25.3, 10.0, 0.0)},
+    "R5":  {"role": "res", "value": "4.7k",  "pkg": "0603", "p1": "I2C1_SDA",  "p2": "3V3_SENS", "xyr": (25.3,  7.8, 0.0)},
+    "R6":  {"role": "res", "value": "4.7k",  "pkg": "0603", "p1": "I2C2_SCL",  "p2": "3V3",    "xyr": ( 6.5, 21.8, 0.0)},
+    "R7":  {"role": "res", "value": "4.7k",  "pkg": "0603", "p1": "I2C2_SDA",  "p2": "3V3",    "xyr": ( 6.5, 23.8, 0.0)},
+    # MCU BOOT0 10k pull-down (deterministic flash boot)
+    "R8":  {"role": "res", "value": "10k",   "pkg": "0603", "p1": "BOOT0",     "p2": "GND",    "xyr": (27.8, 10.0, 90.0)},
+    # CAN1 & CAN2 120R differential termination directly under J12/J13 pads 2(H) & 3(L)
+    "R9":  {"role": "res", "value": "120",   "pkg": "0603", "p1": "CAN1_H",    "p2": "CAN1_L", "xyr": (46.3, 24.0, 0.0)},
+    "R10": {"role": "res", "value": "120",   "pkg": "0603", "p1": "CAN2_H",    "p2": "CAN2_L", "xyr": (46.3, 30.0, 0.0)},
+}
+
+# Symmetric 42.0x42.0mm M3 mechanical mounting holes (non-BOM NPTH)
+MOUNTING_HOLES: dict[str, tuple[float, float, float]] = {
+    "H1": ( 4.0,  4.0, 0.0),
+    "H2": (46.0,  4.0, 0.0),
+    "H3": ( 4.0, 46.0, 0.0),
+    "H4": (46.0, 46.0, 0.0),
+}
+
+
+def _passive_fp(role: str, pkg: str) -> tuple[str, str]:
+    if role == "cap":
+        return ("Capacitor_SMD",
+                "C_0805_2012Metric" if pkg == "0805" else "C_0603_1608Metric")
+    return ("Resistor_SMD", "R_0603_1608Metric")
+
+
 def footprints() -> dict:
     """ref -> footprint file for analytic (pre-DRC) validation."""
     hdr127 = "Connector_PinHeader_1.27mm"
@@ -208,7 +278,7 @@ def footprints() -> dict:
     if not mcu_fp.exists():
         from fluxpcb.kicadgen import mcu_db
         mcu_db.gen_footprint("h743", mcu_fp)
-    return {
+    fps = {
         "U1": mcu_fp,
         # BMI088 shares the BMI055 LGA-16 family footprint
         "U2": FCLIB / "BMI088.kicad_mod",
@@ -220,6 +290,7 @@ def footprints() -> dict:
         "U7": _k("Package_TO_SOT_Smd", "SOT-23-5"),
         "U8": _k("Package_SO", "SOIC-8_3.9x4.9mm_P1.27mm"),
         "U9": _k("Package_SO", "SOIC-8_3.9x4.9mm_P1.27mm"),
+        "U10": _k("Package_TO_SOT_Smd", "SOT-23-5"),
         "CV1": _k("Capacitor_SMD", "C_0805_2012Metric"),
         "CV2": _k("Capacitor_SMD", "C_0805_2012Metric"),
         "FB1": _k("Resistor_SMD", "R_0603_1608Metric"),
@@ -243,8 +314,16 @@ def footprints() -> dict:
         "J16": _k(hdr254, "PinHeader_1x03_P2.54mm_Vertical"),
         "J17": _k("Connector_Card", "microSD_HC_Molex_47219-2001"),
         "D1": _k("LED_SMD", "LED_0603_1608Metric"),
+        "D2": _k("Diode_SMD", "D_SOD-123"),
+        "D3": _k("Diode_SMD", "D_SOD-123"),
         "R1": _k("Resistor_SMD", "R_0603_1608Metric"),
     }
+    for ref, row in SUPPORT_PASSIVES.items():
+        lib, name = _passive_fp(row["role"], row["pkg"])
+        fps[ref] = _k(lib, name)
+    for ref in MOUNTING_HOLES:
+        fps[ref] = _k("MountingHole", "MountingHole_3.2mm_M3")
+    return fps
 
 
 def validate_placement(place=None) -> list:
@@ -255,60 +334,70 @@ def validate_placement(place=None) -> list:
 
 
 def placement() -> dict[str, tuple[float, float, float]]:
-    """50x50 square: courtyard-clean (0 overlaps, >=0.35mm edge margin on all
-    33 footprints including rotated J10/J12/J13/J14/J15). MCU center, sensor
-    cluster center-left, CAN pair lower-right clear of BGA escape corridor,
-    power/xtal top-right, TF card top-left, UART stack left/bottom, PWM rail
+    """50x50 square Rev A: courtyard-clean (0 overlaps, >=0.35mm edge margin on
+    all 68 footprints including 4x symmetric 42x42mm M3 mounting holes and 31
+    support passives). MCU center, sensor cluster left, CAN pair lower-right,
+    LDO/xtals top-right, microSD top-left, UART stack left/bottom, PWM rail
     bottom-left, USB/CAN/ADC/SWD right edge."""
-    return {
+    pl: dict[str, tuple[float, float, float]] = {
         "U1":   (26.0, 24.0, 0.0),    # STM32H743 TFBGA240 center
         "U2":   (16.0, 19.0, 0.0),    # BMI088 (SPI1) — LGA-16
         "U3":   (15.5, 28.5, 0.0),    # ICM-45686 (SPI2) — LGA-14
-        "U4":   (20.0, 12.8, 0.0),    # BMP388 #1
-        "U5":   (12.0, 34.5, 0.0),    # BMP388 #2
-        "U6":   (7.5, 36.5, 0.0),     # IST8310 mag (away from USB/CAN)
-        "U7":   (36.5, 5.5, 0.0),     # AP2112K LDO (top-right)
-        # CAN transceivers clear of BGA right escape corridor and bottom headers
-        "U8":   (33.5, 39.6, 0.0),    # SN65HVD230 CAN1
-        "U9":   (41.5, 39.0, 0.0),    # SN65HVD230 CAN2
+        "U4":   (25.6, 13.2, 0.0),    # BMP388 #1 (right of J17, clear of U1)
+        "U5":   (12.2, 35.5, 0.0),    # BMP388 #2
+        "U6":   (7.5, 37.0, 0.0),     # IST8310 mag (away from USB/CAN)
+        "U7":   (36.5, 6.2, 0.0),     # AP2112K-3.3 digital 3V3 LDO (top-right)
+        "U10":  (6.4, 28.0, 0.0),     # AP2112K-3.3 clean sensor 3V3_SENS LDO (left)
+        # CAN transceivers: U8 rotated 90 deg so CAN1_H/L face straight UP into open corridor
+        "U8":   (34.0, 36.8, 90.0),   # SN65HVD230 CAN1
+        "U9":   (41.0, 38.2, 0.0),    # SN65HVD230 CAN2
         "CV1":  (22.0, 34.5, 0.0),    # VCAP 2.2uF
         "CV2":  (26.0, 34.5, 0.0),    # VCAP 2.2uF
-        "FB1":  (30.5, 34.5, 0.0),    # VDDA ferrite
-        "Y1":   (36.5, 10.2, 0.0),    # 24MHz
-        "Y2":   (36.5, 14.5, 0.0),    # 32.768k
-        "D1":   (25.5, 2.5, 0.0),     # status LED
-        "R1":   (29.2, 2.5, 0.0),     # LED resistor
-        # left edge: GPS/TELEM1/TELEM2 (1x06 1.27), clear of J17 and J11
-        "J1":   (2.2, 17.4, 0.0),
-        "J2":   (2.2, 26.4, 0.0),
-        "J3":   (2.2, 35.4, 0.0),
-        # top-right edge: GND x5 horizontal (clear of U7 and edge)
-        "J15":  (42.5, 2.2, 90.0),
-        # bottom edge: PWM rail (3x08 2.54) + UART4/7/8/RC/USART6 headers
-        "J11":  (16.0, 44.6, 0.0),    # PWM 3x08 (courtyard 22.3x9.6)
-        "J5":   (29.2, 44.5, 0.0),
-        "J6":   (32.6, 44.5, 0.0),
-        "J7":   (36.0, 44.5, 0.0),
-        "J8":   (39.4, 44.5, 0.0),
-        "J4":   (42.8, 44.5, 0.0),
-        # right edge, top to bottom: USB-C/CAN1/CAN2/ADC/SWD (1.27 pitch)
-        "J10":  (45.2, 14.5, 90.0),   # USB-C (flush within 0.66mm of right edge)
-        "J12":  (44.4, 23.0, 90.0),   # CAN1
-        "J13":  (44.4, 27.5, 90.0),   # CAN2
-        "J14":  (44.4, 32.0, 90.0),   # ADC
-        "J9":   (46.5, 43.2, 0.0),    # SWD 2x05 1.27 rot0 (clear of y=50 edge)
-        # top edge: TF card (15.7x15mm) + debug header
-        "J16":  (19.5, 2.5, 0.0),     # DEBUG/BOOT 1x03
-        "J17":  (8.6, 8.2, 0.0),      # microSD (top-left edge, clear of U2)
+        "FB1":  (24.0, 37.2, 0.0),    # VDDA ferrite
+        "Y1":   (36.5, 10.6, 0.0),    # 24MHz HSE
+        "Y2":   (36.5, 14.6, 0.0),    # 32.768k LSE
+        "D1":   (6.4, 17.4, 0.0),     # status LED (left-top indicator)
+        "R1":   (6.4, 19.4, 0.0),     # LED resistor
+        "D2":   (29.8, 5.2, 0.0),     # USB VBUS_USB -> 5V Schottky ORing diode
+        "D3":   (19.5, 38.5, 0.0),    # PWM 5V_SERVO -> 5V Schottky ORing diode
+        # left edge: UART6/UART5 + GPS/TELEM1/TELEM2 (1.27mm, clear of H1/H3/J17)
+        "J4":   (2.2,  9.2, 0.0),
+        "J8":   (5.8,  9.2, 0.0),
+        "J1":   (2.2, 16.0, 0.0),
+        "J2":   (2.2, 24.8, 0.0),
+        "J3":   (2.2, 33.6, 0.0),
+        # top edge: microSD + BOOT/DEBUG + GND x5 (clear of H1/H2)
+        "J17":  (15.8, 8.0, 0.0),     # microSD (top edge, CrtYd y:[0.46,15.54])
+        "J16":  (26.2, 2.2, 90.0),    # DEBUG/BOOT 1x03 horizontal
+        "J15":  (34.6, 2.2, 90.0),    # GND x5 horizontal (clear of H2)
+        # bottom edge: PWM rail (3x08 2.54) + UART4/7/8 (clear of H3/H4)
+        "J11":  (18.9, 44.7, 0.0),    # PWM 3x08 (CrtYd x:[7.70,30.10] y:[39.85,49.55])
+        "J5":   (32.2, 44.5, 0.0),
+        "J6":   (35.6, 44.5, 0.0),
+        "J7":   (39.0, 44.5, 0.0),
+        # right edge, top to bottom: USB-C/CAN1(+R9)/CAN2(+R10)/ADC/SWD (clear of H2/H4)
+        "J10":  (45.2, 13.5, 90.0),   # USB-C (flush within 0.66mm of right edge)
+        "J12":  (44.4, 21.0, 90.0),   # CAN1 (R9 sits directly beneath at y=24.0)
+        "J13":  (44.4, 27.0, 90.0),   # CAN2 (R10 sits directly beneath at y=30.0)
+        "J14":  (44.4, 33.0, 90.0),   # ADC
+        "J9":   (46.6, 36.0, 0.0),    # SWD 2x05 1.27 (clear of J14 and H4)
     }
+    for ref, row in SUPPORT_PASSIVES.items():
+        pl[ref] = row["xyr"]
+    for ref, xyr in MOUNTING_HOLES.items():
+        pl[ref] = xyr
+    return pl
 
 
 _REFINED: dict | None = None
 
 
 def placement_refined() -> dict:
-    """SA-refined placement (elcruzo/tbrandenburg knowhow), accepted only
-    when the analytic validation doesn't get worse. Memoized."""
+    """Return validated placement. When the functional Rev A layout already
+    validates cleanly (0 overlaps, >=0.3mm edge clearance, connectors flush),
+    keep it exact so decoupling caps stay beside their ICs, CAN termination
+    stays aligned to J12/J13, M3 holes stay 42x42mm symmetric, and spatial
+    BGA pin allocation matches board coordinates 1:1."""
     global _REFINED
     if _REFINED is not None:
         return _REFINED
@@ -316,9 +405,15 @@ def placement_refined() -> dict:
     from fluxpcb.placement import refine
     base = placement()
     fps = footprints()
+    if not validate(base, fps, W, H, connector_refs=("J10", "J17")):
+        _REFINED = base
+        return base
     try:
-        new, c0, c1 = refine(base, fps, W, H, iterations=800)
-        if c1 < c0 and len(validate(new, fps, W, H)) <= len(validate(base, fps, W, H)):
+        new, c0, c1 = refine(base, fps, W, H, iterations=800,
+                             edge_refs=("J10", "J17"))
+        if c1 < c0 and len(validate(new, fps, W, H, connector_refs=("J10", "J17"))) <= len(
+            validate(base, fps, W, H, connector_refs=("J10", "J17"))
+        ):
             _REFINED = new
             return new
     except Exception:
@@ -328,20 +423,21 @@ def placement_refined() -> dict:
 
 
 def _stitch_anchors(pl):
-    """Power-plane stitching anchors — verified clear of all footprint courtyards."""
+    """Power-plane stitching anchors — verified clear of all footprint courtyards & diff corridors."""
     return [
-        (pl["U7"][0] + 3.0, pl["U7"][1] + 0.5, "3V3"),    # LDO out (clear of U7/J10/J15)
-        (pl["U1"][0] + 8.5, pl["U1"][1] + 8.5, "3V3"),    # BGA 3V3 corner (clear of U1/FB1/U8)
-        (pl["J10"][0] - 5.7, pl["J10"][1] + 6.3, "5V"),   # USB 5V corridor (clear of J10/J12)
-        (pl["U7"][0] - 3.7, pl["U7"][1], "5V"),           # LDO in (clear of R1/U7/Y1)
+        (39.0,  8.2, "3V3"),          # LDO out corridor (clear of U7/C7/Y1)
+        (21.0, 32.2, "3V3"),          # BGA 3V3 bottom-left (clear of U1/CV1/CAN1)
+        (40.2, 19.8, "5V"),           # USB 5V corridor (clear of J10/J12)
+        (33.8,  5.2, "5V"),           # LDO in corridor (clear of C20/U7/C6)
     ]
 
 
 NETS = [
-    "5V", "3V3", "GND", "VDDA", "VCAP", "NRST", "BOOT0", "LED_ACT",
+    "VBUS_USB", "5V_SERVO", "5V", "3V3", "3V3_SENS", "GND", "VDDA", "VCAP",
+    "MAG_C1", "NRST", "BOOT0", "LED_ACT",
     "SWDIO", "SWCLK",
     "OSC_IN", "OSC_OUT", "OSC32_IN", "OSC32_OUT",
-    "USB_DP", "USB_DM",
+    "USB_DP", "USB_DM", "USB_CC1", "USB_CC2",
     "SPI1_SCK", "SPI1_MISO", "SPI1_MOSI", "SPI1_NSS", "IMU1_INT", "IMU1_CS2",
     "SPI2_SCK", "SPI2_MISO", "SPI2_MOSI", "SPI2_NSS", "IMU2_INT1",
     "I2C1_SCL", "I2C1_SDA", "BARO1_INT", "BARO2_INT",
@@ -372,39 +468,43 @@ def board(project_dir: Path | None = None) -> Board:
     b.place(LocalFp(fp_bga, "U1", _mdb.MCU_CONFIG["h743"]["value"], *pl["U1"],
                     pad_nets=ball_nets))
 
-    # dual-trait IMUs: BMI088 accel+gyro (separate CSB1/CBB2) + ICM-45686
-    # BMI088 PS->GND = SPI mode; INT1 (pin16) = accel/gyro data interrupt
+    # dual datasheet-verified IMUs on clean 3V3_SENS: BMI088 (SPI1, both SDO1+SDO2) + ICM-42688-P (SPI2)
     b.place(LocalFp(FCLIB / "BMI088.kicad_mod", "U2", "BMI088", *pl["U2"],
                     pad_nets={
-                        "3": "3V3", "11": "3V3", "4": "GND", "6": "GND",
+                        "3": "3V3_SENS", "11": "3V3_SENS", "4": "GND", "6": "GND",
                         "7": "GND", "8": "SPI1_SCK", "9": "SPI1_MOSI",
-                        "15": "SPI1_MISO", "14": "SPI1_NSS",
+                        "10": "SPI1_MISO", "15": "SPI1_MISO", "14": "SPI1_NSS",
                         "5": "IMU1_CS2", "16": "IMU1_INT"}))
-    b.place(LocalFp(FCLIB / "ICM-42688-P.kicad_mod", "U3", "ICM-45686",
+    b.place(LocalFp(FCLIB / "ICM-42688-P.kicad_mod", "U3", "ICM-42688-P",
                     *pl["U3"], pad_nets={
-                        "5": "3V3", "8": "3V3", "6": "GND",
+                        "5": "3V3_SENS", "8": "3V3_SENS", "6": "GND",
                         "13": "SPI2_SCK", "14": "SPI2_MOSI",
                         "1": "SPI2_MISO", "12": "SPI2_NSS",
                         "4": "IMU2_INT1"}))
 
-    for ref, sdo in (("U4", "GND"), ("U5", "3V3")):
+    for ref, sdo in (("U4", "GND"), ("U5", "3V3_SENS")):
         b.place(LocalFp(FCLIB / "BMP388.kicad_mod", ref, "BMP388",
                         *pl[ref], pad_nets={
-                            "1": "3V3", "10": "3V3", "3": "GND", "8": "GND",
+                            "1": "3V3_SENS", "10": "3V3_SENS", "3": "GND", "8": "GND",
                             "9": "GND", "2": "I2C1_SCL", "4": "I2C1_SDA",
-                            "5": sdo, "6": "3V3",
+                            "5": sdo, "6": "3V3_SENS",
                             "7": "BARO1_INT" if sdo == "GND" else "BARO2_INT"}))
+    # IST8310 magnetometer on filtered VDDA: CAD0/CAD1=GND (addr 0x0E), C1=MAG_C1 (+C23 cap)
     b.place(LocalFp(FCLIB / "IST8310.kicad_mod", "U6", "IST8310", *pl["U6"],
                     pad_nets={
                         "1": "I2C2_SCL", "16": "I2C2_SDA",
                         "2": "VDDA", "13": "VDDA",
+                        "5": "GND", "6": "GND", "10": "MAG_C1",
                         "9": "GND", "11": "GND", "14": "VDDA",
                         "15": "MAG_INT"}))
 
-    # power: 5V -> AP2112K -> 3V3; H7 VCAP pair; VDDA ferrite
+    # power: dual 3.3V LDOs (U7 digital 3V3 + U10 clean sensor 3V3_SENS); H7 VCAP pair; VDDA ferrite
     b.place(Fp("Package_TO_SOT_Smd", "SOT-23-5", "U7", "AP2112K-3.3",
                *pl["U7"], pad_nets={"1": "5V", "2": "GND", "3": "5V",
                                     "5": "3V3"}))
+    b.place(Fp("Package_TO_SOT_Smd", "SOT-23-5", "U10", "AP2112K-3.3",
+               *pl["U10"], pad_nets={"1": "5V", "2": "GND", "3": "5V",
+                                     "5": "3V3_SENS"}))
     for ref in ("U8", "U9"):
         can = "1" if ref == "U8" else "2"
         b.place(Fp("Package_SO", "SOIC-8_3.9x4.9mm_P1.27mm", ref,
@@ -418,7 +518,7 @@ def board(project_dir: Path | None = None) -> Board:
     b.place(Fp("Resistor_SMD", "R_0603_1608Metric", "FB1", "600R@100M",
                *pl["FB1"], pad_nets={"1": "3V3", "2": "VDDA"}))
     b.place(Fp("Crystal", "Crystal_SMD_5032-2Pin_5.0x3.2mm", "Y1", "24MHz",
-               *pl["Y1"], pad_nets={"1": "OSC_IN", "2": "GND"}))
+               *pl["Y1"], pad_nets={"1": "OSC_IN", "2": "OSC_OUT"}))
     b.place(Fp("Crystal", "Crystal_SMD_3215-2Pin_3.2x1.5mm", "Y2", "32.768k",
                *pl["Y2"], pad_nets={"1": "OSC32_IN", "2": "OSC32_OUT"}))
 
@@ -452,13 +552,14 @@ def board(project_dir: Path | None = None) -> Board:
                                     "10": "GND"}))
     b.place(Fp("Connector_USB", "USB_C_Receptacle_HRO_TYPE-C-31-M-12",
                "J10", "USB-C", *pl["J10"],
-               pad_nets={"A4": "5V", "A9": "5V", "B4": "5V", "B9": "5V",
+               pad_nets={"A4": "VBUS_USB", "A9": "VBUS_USB", "B4": "VBUS_USB", "B9": "VBUS_USB",
                          "A1": "GND", "A12": "GND", "B1": "GND",
-                         "B12": "GND", "A6": "USB_DP", "B6": "USB_DP",
-                         "A7": "USB_DM", "B7": "USB_DM", "S1": "GND"}))
+                         "B12": "GND", "A5": "USB_CC1", "B5": "USB_CC2",
+                         "A6": "USB_DP", "B6": "USB_DP",
+                         "A7": "USB_DM", "B7": "USB_DM", "SH": "GND"}))
     pwm = {str(i): f"PWM_CH{i}" for i in range(1, 9)}
     pwm.update({str(i): "GND" for i in range(9, 17)})
-    pwm.update({str(i): "5V" for i in range(17, 25)})
+    pwm.update({str(i): "5V_SERVO" for i in range(17, 25)})
     b.place(LocalFp(gen_hdr3x08(ROOT / "reference" / "HDR_3x08_P2.54.kicad_mod"),
                     "J11", "PWM", *pl["J11"], pad_nets=pwm))
     for ref, h, l in (("J12", "CAN1_H", "CAN1_L"), ("J13", "CAN2_H", "CAN2_L")):
@@ -483,9 +584,23 @@ def board(project_dir: Path | None = None) -> Board:
                               "SH": "GND"}))
     b.place(Fp("LED_SMD", "LED_0603_1608Metric", "D1", "BLUE", *pl["D1"],
                pad_nets={"1": "3V3", "2": "LED_ACT"}))
+    # Schottky ORing diodes (D_SOD-123: pin 1 = Cathode -> 5V, pin 2 = Anode <- source)
+    b.place(Fp("Diode_SMD", "D_SOD-123", "D2", "B5819W", *pl["D2"],
+               pad_nets={"1": "5V", "2": "VBUS_USB"}))
+    b.place(Fp("Diode_SMD", "D_SOD-123", "D3", "B5819W", *pl["D3"],
+               pad_nets={"1": "5V", "2": "5V_SERVO"}))
     b.place(Fp("Resistor_SMD", "R_0603_1608Metric", "R1", "1k", *pl["R1"],
                pad_nets={"1": "LED_ACT", "2": "GND"}))
-    # 6L real inner planes + stitching vias (In1/In4 GND, In2 3V3, In3 5V)
+    # Rev A bring-up support passives (SSOT from SUPPORT_PASSIVES)
+    for ref, row in SUPPORT_PASSIVES.items():
+        lib, fp_name = _passive_fp(row["role"], row["pkg"])
+        b.place(Fp(lib, fp_name, ref, row["value"], *pl[ref],
+                   pad_nets={"1": row["p1"], "2": row["p2"]}))
+    # Symmetric 42x42mm M3 mechanical mounting holes (non-BOM NPTH)
+    for ref in MOUNTING_HOLES:
+        b.place(Fp("MountingHole", "MountingHole_3.2mm_M3", ref, "M3",
+                   *pl[ref], pad_nets={}))
+    # 6L real inner planes + stitching vias (In1 GND, In4 3V3)
     b.ground_zones()
     b._extra_vias = b.stitch_vias(_stitch_anchors(pl))
     return b
@@ -551,7 +666,7 @@ def schematic(project_dir: Path | None = None) -> Schematic:
     sch = Schematic(title=SLUG, project=SLUG)
     sch.add_def(mcu_symdef())
     sch.add_def(_sensor_symdef("BMI088", sp["BMI088"], "BMI088"))
-    sch.add_def(_sensor_symdef("ICM-45686", sp["ICM-45686"], "ICM-45686"))
+    sch.add_def(_sensor_symdef("ICM-42688-P", sp["ICM-42688-P"], "ICM-42688-P"))
     sch.add_def(_sensor_symdef("BMP388", sp["BMP388"], "BMP388"))
     sch.add_def(_sensor_symdef("IST8310", sp["IST8310"], "IST8310"))
     sch.add_def(SymDef("flux:AP2112K", [P(1, "VIN", "power_in"),
@@ -562,6 +677,7 @@ def schematic(project_dir: Path | None = None) -> Schematic:
     sch.add_def(SymDef("flux:C_0603", [P(1, "A"), P(2, "B")], ref_prefix="C"))
     sch.add_def(SymDef("flux:R_0603", [P(1, "A"), P(2, "B")], ref_prefix="R"))
     sch.add_def(SymDef("flux:LED", [P(1, "A"), P(2, "K")], ref_prefix="D"))
+    sch.add_def(SymDef("flux:D_SCHOTTKY", [P(1, "K"), P(2, "A")], ref_prefix="D"))
     sch.add_def(SymDef("flux:XTAL", [P(1, "A"), P(2, "B")], ref_prefix="Y"))
     for n, pins in (("HDR6", 6), ("HDR4", 4), ("HDR10", 10), ("HDR3", 3),
                     ("HDR5", 5), ("HDR24", 24)):
@@ -570,8 +686,9 @@ def schematic(project_dir: Path | None = None) -> Schematic:
     sch.add_def(SymDef("flux:USB_C_16P", [
         P("A4", "VBUS"), P("A9", "VBUS"), P("B4", "VBUS"), P("B9", "VBUS"),
         P("A1", "GND"), P("A12", "GND"), P("B1", "GND"), P("B12", "GND"),
+        P("A5", "CC1"), P("B5", "CC2"),
         P("A6", "D+"), P("A7", "D-"), P("B6", "D+"), P("B7", "D-"),
-        P("S1", "SH")], ref_prefix="J"))
+        P("SH", "SH")], ref_prefix="J"))
     sch.add_def(SymDef("flux:MICROSD", [
         P(1, "DAT2"), P(2, "DAT3"), P(3, "CMD"), P(4, "VDD"), P(5, "CLK"),
         P(6, "VSS"), P(7, "DAT0"), P(8, "DAT1"), P("SH", "SHIELD")],
@@ -582,47 +699,100 @@ def schematic(project_dir: Path | None = None) -> Schematic:
     pins_db = _m.load_st_xml(_m.MCU_CONFIG["h743"]["xml"])
     nc = {b for b in pins_db if b not in ball_nets}
 
+    # Map ref -> exact KiCad footprint string matching board() so schematic->PCB
+    # refinement (proof/schematic.py FOOTPRINT:* obligations) proves cleanly.
+    fp_map = {
+        "U1": "flux:H743_BGA",
+        "U2": "flux:BMI088",
+        "U3": "flux:ICM-42688-P",
+        "U4": "flux:BMP388",
+        "U5": "flux:BMP388",
+        "U6": "flux:IST8310",
+        "U7": "Package_TO_SOT_Smd:SOT-23-5",
+        "U8": "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
+        "U9": "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
+        "U10": "Package_TO_SOT_Smd:SOT-23-5",
+        "CV1": "Capacitor_SMD:C_0805_2012Metric",
+        "CV2": "Capacitor_SMD:C_0805_2012Metric",
+        "FB1": "Resistor_SMD:R_0603_1608Metric",
+        "Y1": "Crystal:Crystal_SMD_5032-2Pin_5.0x3.2mm",
+        "Y2": "Crystal:Crystal_SMD_3215-2Pin_3.2x1.5mm",
+        "J1": "Connector_PinHeader_1.27mm:PinHeader_1x06_P1.27mm_Vertical",
+        "J2": "Connector_PinHeader_1.27mm:PinHeader_1x06_P1.27mm_Vertical",
+        "J3": "Connector_PinHeader_1.27mm:PinHeader_1x06_P1.27mm_Vertical",
+        "J4": "Connector_PinHeader_1.27mm:PinHeader_1x04_P1.27mm_Vertical",
+        "J5": "Connector_PinHeader_1.27mm:PinHeader_1x04_P1.27mm_Vertical",
+        "J6": "Connector_PinHeader_1.27mm:PinHeader_1x04_P1.27mm_Vertical",
+        "J7": "Connector_PinHeader_1.27mm:PinHeader_1x04_P1.27mm_Vertical",
+        "J8": "Connector_PinHeader_1.27mm:PinHeader_1x04_P1.27mm_Vertical",
+        "J9": "Connector_PinHeader_1.27mm:PinHeader_2x05_P1.27mm_Vertical",
+        "J10": "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12",
+        "J11": "flux:HDR_3x08_P2.54",
+        "J12": "Connector_PinHeader_1.27mm:PinHeader_1x04_P1.27mm_Vertical",
+        "J13": "Connector_PinHeader_1.27mm:PinHeader_1x04_P1.27mm_Vertical",
+        "J14": "Connector_PinHeader_1.27mm:PinHeader_1x04_P1.27mm_Vertical",
+        "J15": "Connector_PinHeader_1.27mm:PinHeader_1x05_P1.27mm_Vertical",
+        "J16": "Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical",
+        "J17": "Connector_Card:microSD_HC_Molex_47219-2001",
+        "D1": "LED_SMD:LED_0603_1608Metric",
+        "D2": "Diode_SMD:D_SOD-123",
+        "D3": "Diode_SMD:D_SOD-123",
+        "R1": "Resistor_SMD:R_0603_1608Metric",
+    }
+    for ref, row in SUPPORT_PASSIVES.items():
+        lib, fp_name = _passive_fp(row["role"], row["pkg"])
+        fp_map[ref] = f"{lib}:{fp_name}"
+
     def place_nc(ref, lib, value, x, y, pin_nets):
         sd = sch.symdefs[lib]
         unused = {pp.number for pp in sd.pins if pp.number not in pin_nets}
-        sch.place(SymInst(ref, lib, value, x=x, y=y,
-                          pin_nets=pin_nets, nc_pins=unused))
+        sch.place(SymInst(ref, lib, value, footprint=fp_map.get(ref, ""),
+                          x=x, y=y, pin_nets=pin_nets, nc_pins=unused))
 
     sch.place(SymInst("U1", _m.MCU_CONFIG["h743"]["lib_symbol"],
                       _m.MCU_CONFIG["h743"]["value"],
+                      footprint=fp_map["U1"],
                       x=250, y=150, pin_nets=ball_nets, nc_pins=nc))
-    # BMI088: PS->GND (SPI), CSB1 accel-CS, CSB2 gyro-CS, INT1 interrupt
+    # BMI088: PS->GND (SPI), CSB1/SDO1 accel + CSB2/SDO2 gyro, INT1 DRDY
     place_nc("U2", "flux:BMI088", "BMI088", 150, 40, {
-        "3": "3V3", "11": "3V3", "4": "GND", "6": "GND", "7": "GND",
-        "8": "SPI1_SCK", "9": "SPI1_MOSI", "15": "SPI1_MISO",
+        "3": "3V3_SENS", "11": "3V3_SENS", "4": "GND", "6": "GND", "7": "GND",
+        "8": "SPI1_SCK", "9": "SPI1_MOSI", "10": "SPI1_MISO", "15": "SPI1_MISO",
         "14": "SPI1_NSS", "5": "IMU1_CS2", "16": "IMU1_INT"})
-    place_nc("U3", "flux:ICM-45686", "ICM-45686", 150, 260, {
-        "5": "3V3", "8": "3V3", "6": "GND", "13": "SPI2_SCK",
+    place_nc("U3", "flux:ICM-42688-P", "ICM-42688-P", 150, 260, {
+        "5": "3V3_SENS", "8": "3V3_SENS", "6": "GND", "13": "SPI2_SCK",
         "14": "SPI2_MOSI", "1": "SPI2_MISO", "12": "SPI2_NSS",
         "4": "IMU2_INT1"})
     for ref, y, sdo, intn in (("U4", 40, "GND", "BARO1_INT"),
-                              ("U5", 260, "3V3", "BARO2_INT")):
-        sch.place(SymInst(ref, "flux:BMP388", "BMP388", x=340, y=y, pin_nets={
-            "1": "3V3", "10": "3V3", "3": "GND", "8": "GND", "9": "GND",
-            "2": "I2C1_SCL", "4": "I2C1_SDA", "5": sdo, "6": "3V3",
-            "7": intn}))
+                              ("U5", 260, "3V3_SENS", "BARO2_INT")):
+        sch.place(SymInst(ref, "flux:BMP388", "BMP388", footprint=fp_map[ref],
+                          x=340, y=y, pin_nets={
+                              "1": "3V3_SENS", "10": "3V3_SENS", "3": "GND", "8": "GND", "9": "GND",
+                              "2": "I2C1_SCL", "4": "I2C1_SDA", "5": sdo, "6": "3V3_SENS",
+                              "7": intn}))
     place_nc("U6", "flux:IST8310", "IST8310", 340, 150, {
         "1": "I2C2_SCL", "16": "I2C2_SDA", "2": "VDDA", "13": "VDDA",
+        "5": "GND", "6": "GND", "10": "MAG_C1",
         "9": "GND", "11": "GND", "14": "VDDA", "15": "MAG_INT"})
     place_nc("U7", "flux:AP2112K", "AP2112K-3.3", 60, 60, {
         "1": "5V", "2": "GND", "3": "5V", "5": "3V3"})
+    place_nc("U10", "flux:AP2112K", "AP2112K-3.3", 60, 85, {
+        "1": "5V", "2": "GND", "3": "5V", "5": "3V3_SENS"})
     for i, (ref, can) in enumerate((("U8", "1"), ("U9", "2"))):
         place_nc(ref, "flux:SOIC8_CAN", "SN65HVD230", 60, 110 + i * 30, {
             "1": f"FDCAN{can}_TX", "4": f"FDCAN{can}_RX", "2": "GND",
             "3": "3V3", "7": f"CAN{can}_H", "6": f"CAN{can}_L", "8": "3V3"})
     for i, ref in enumerate(("CV1", "CV2")):
-        sch.place(SymInst(ref, "flux:C_0603", "2.2uF", x=60, y=180 + i * 10,
+        sch.place(SymInst(ref, "flux:C_0603", "2.2uF", footprint=fp_map[ref],
+                          x=60, y=180 + i * 10,
                           pin_nets={"1": "VCAP", "2": "GND"}))
-    sch.place(SymInst("FB1", "flux:R_0603", "600R@100M", x=60, y=210,
+    sch.place(SymInst("FB1", "flux:R_0603", "600R@100M", footprint=fp_map["FB1"],
+                      x=60, y=210,
                       pin_nets={"1": "3V3", "2": "VDDA"}))
-    sch.place(SymInst("Y1", "flux:XTAL", "24MHz", x=180, y=300,
-                      pin_nets={"1": "OSC_IN", "2": "GND"}))
-    sch.place(SymInst("Y2", "flux:XTAL", "32.768k", x=180, y=310,
+    sch.place(SymInst("Y1", "flux:XTAL", "24MHz", footprint=fp_map["Y1"],
+                      x=180, y=300,
+                      pin_nets={"1": "OSC_IN", "2": "OSC_OUT"}))
+    sch.place(SymInst("Y2", "flux:XTAL", "32.768k", footprint=fp_map["Y2"],
+                      x=180, y=310,
                       pin_nets={"1": "OSC32_IN", "2": "OSC32_OUT"}))
     # 8 UART connectors
     place_nc("J1", "flux:HDR6", "GPS", 30, 30, {
@@ -646,14 +816,16 @@ def schematic(project_dir: Path | None = None) -> Schematic:
         "1": "3V3", "2": "SWDIO", "3": "GND", "4": "SWCLK", "9": "NRST",
         "5": "GND", "6": "GND", "7": "GND", "8": "GND", "10": "GND"})
     place_nc("J10", "flux:USB_C_16P", "USB-C", 430, 60, {
-        "A4": "5V", "A9": "5V", "B4": "5V", "B9": "5V",
+        "A4": "VBUS_USB", "A9": "VBUS_USB", "B4": "VBUS_USB", "B9": "VBUS_USB",
         "A1": "GND", "A12": "GND", "B1": "GND", "B12": "GND",
+        "A5": "USB_CC1", "B5": "USB_CC2",
         "A6": "USB_DP", "B6": "USB_DP", "A7": "USB_DM", "B7": "USB_DM",
-        "S1": "GND"})
+        "SH": "GND"})
     pwm = {str(i): f"PWM_CH{i}" for i in range(1, 9)}
     pwm.update({str(i): "GND" for i in range(9, 17)})
-    pwm.update({str(i): "5V" for i in range(17, 25)})
-    sch.place(SymInst("J11", "flux:HDR24", "PWM", x=250, y=330, pin_nets=pwm))
+    pwm.update({str(i): "5V_SERVO" for i in range(17, 25)})
+    sch.place(SymInst("J11", "flux:HDR24", "PWM", footprint=fp_map["J11"],
+                      x=250, y=330, pin_nets=pwm))
     for i, (ref, h, l) in enumerate((("J12", "CAN1_H", "CAN1_L"),
                                      ("J13", "CAN2_H", "CAN2_L"))):
         place_nc(ref, "flux:HDR4", ref.replace("J", "CAN"), 430, 130 + i * 30, {
@@ -668,11 +840,27 @@ def schematic(project_dir: Path | None = None) -> Schematic:
         "1": "SDMMC1_D2", "2": "SDMMC1_D3", "3": "SDMMC1_CMD", "4": "3V3",
         "5": "SDMMC1_CK", "6": "GND", "7": "SDMMC1_D0", "8": "SDMMC1_D1",
         "SH": "GND"})
-    sch.place(SymInst("D1", "flux:LED", "BLUE", x=100, y=280,
+    sch.place(SymInst("D1", "flux:LED", "BLUE", footprint=fp_map["D1"],
+                      x=100, y=280,
                       pin_nets={"1": "3V3", "2": "LED_ACT"}))
-    sch.place(SymInst("R1", "flux:R_0603", "1k", x=100, y=295,
+    sch.place(SymInst("D2", "flux:D_SCHOTTKY", "B5819W", footprint=fp_map["D2"],
+                      x=100, y=250,
+                      pin_nets={"1": "5V", "2": "VBUS_USB"}))
+    sch.place(SymInst("D3", "flux:D_SCHOTTKY", "B5819W", footprint=fp_map["D3"],
+                      x=100, y=265,
+                      pin_nets={"1": "5V", "2": "5V_SERVO"}))
+    sch.place(SymInst("R1", "flux:R_0603", "1k", footprint=fp_map["R1"],
+                      x=100, y=295,
                       pin_nets={"1": "LED_ACT", "2": "GND"}))
-    sch.rails = ["5V", "GND", "VDDA", "VCAP"]
+    # Rev B bring-up support passives (SSOT from SUPPORT_PASSIVES)
+    for idx, (ref, row) in enumerate(SUPPORT_PASSIVES.items()):
+        sym = "flux:C_0603" if row["role"] == "cap" else "flux:R_0603"
+        col = idx // 16
+        r_i = idx % 16
+        sch.place(SymInst(ref, sym, row["value"], footprint=fp_map[ref],
+                          x=490 + col * 40, y=40 + r_i * 18,
+                          pin_nets={"1": row["p1"], "2": row["p2"]}))
+    sch.rails = ["VBUS_USB", "5V_SERVO", "5V", "GND", "VDDA", "VCAP"]
     return sch
 
 

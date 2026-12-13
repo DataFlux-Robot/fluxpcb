@@ -115,12 +115,17 @@ def test_conjectures_read_the_state_geometry():
                        'v_rail': 3.3, 'drop_limit_mv': 100}],
             'requirements': [{'id': 'R1', 'text': '2-layer, 1.6 mm'}]}
     claims_, unf = conjectures.from_spec(spec, st)
-    assert len(claims_) == 1 and claims_[0]['id'] == 'POWER:DROP:3V3'
-    p = claims_[0]['params']
+    by_id = {c['id']: c for c in claims_}
+    assert set(by_id) == {'POWER:DROP:3V3', 'POWER:J:3V3'}
+    p = by_id['POWER:DROP:3V3']['params']
     assert abs(p['length_mm'] - 4.7) < 1e-6 and abs(p['width_mm'] - 0.2) < 1e-6
     r = profile.run_domain(claims_, profile.parse('full'))
-    assert r['claims'][0]['status'] == 'derived'
-    assert abs(r['claims'][0]['measured'] - 11.58) < 0.05
+    r_by_id = {c['id']: c for c in r['claims']}
+    assert r_by_id['POWER:DROP:3V3']['status'] == 'derived'
+    assert abs(r_by_id['POWER:DROP:3V3']['measured'] - 11.58) < 0.05
+    # 1.0 A on 0.2 mm x 35 um copper = 142.86 A/mm^2 > IPC limit -> honestly refuted
+    assert r_by_id['POWER:J:3V3']['status'] == 'refuted'
+    assert abs(r_by_id['POWER:J:3V3']['measured'] - 142.86) < 0.1
     assert unf and unf[0]['id'] == 'R1'
 
 

@@ -17,15 +17,25 @@ dev = ["pytest>=7.0"]
 
 [project.scripts]
 flux = "fluxpcb.cli:main"
+flux-mcp = "fluxpcb.tools.mcp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["fluxpcb*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "fluxpcb/tests"]
 markers = [
     "board: runs on real board fixtures and needs pcbnew and kicad-cli; skipped when the fixture set (FLUXPCB_FIXTURES) is not installed",
 ]
 
 [tool.setuptools.package-data]
-fluxpcb = ["dashboard/static/*.html"]
+fluxpcb = [
+    "dashboard/static/*.html",
+    "mfg/data/*.json",
+    "partslib/*.json",
+    "knowledge/*.json",
+    "harness/*.json",
+    "harness/policies/*.json",
+    "prompts/*.md",
+    "knowhow_constraints.json",
+]

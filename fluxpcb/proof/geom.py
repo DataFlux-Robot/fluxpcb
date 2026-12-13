@@ -157,12 +157,70 @@ def shape_touch(s1, s2):
     return False
 
 
+def pt_in_poly_holes(p, outer, holes):
+    return pt_in_poly(p, outer) and not any(pt_in_poly(p, h) for h in holes)
+
+
+def circle_poly_holes(c, outer, holes):
+    cx, cy, r = c
+    if pt_in_poly_holes((cx, cy), outer, holes):
+        return True
+    if any_edge(outer, lambda a, b: pt_seg_touch((cx, cy), a, b, 2 * r)):
+        return True
+    return any(any_edge(h, lambda a, b: pt_seg_touch((cx, cy), a, b, 2 * r))
+               for h in holes)
+
+
+def seg_poly_holes(a, b, w, outer, holes):
+    if pt_in_poly_holes(a, outer, holes) or pt_in_poly_holes(b, outer, holes):
+        return True
+    if any_edge(outer, lambda c, d: segs_intersect(a, b, c, d)):
+        return True
+    if any_edge(outer, lambda c, _d: pt_seg_touch(c, a, b, w)):
+        return True
+    for h in holes:
+        if any_edge(h, lambda c, d: segs_intersect(a, b, c, d)):
+            return True
+        if any_edge(h, lambda c, _d: pt_seg_touch(c, a, b, w)):
+            return True
+    return False
+
+
+def poly_poly_holes(p, outer, holes):
+    if any_edge(outer, lambda a, b: any_edge(p, lambda c, d: segs_intersect(a, b, c, d))):
+        return True
+    for h in holes:
+        if any_edge(h, lambda a, b: any_edge(p, lambda c, d: segs_intersect(a, b, c, d))):
+            return True
+    if any(pt_in_poly_holes(v, outer, holes) for v in p):
+        return True
+    return any(pt_in_poly(v, p) for v in outer)
+
+
 def item_touch(a, b):
     if a['net'] != b['net']:
         return False
     if not any(l in b['layers'] for l in a['layers']):
         return False
-    return shape_touch(a['shape'], b['shape'])
+    ha = [list(map(tuple, h)) for h in (a.get('holes') or ())]
+    hb = [list(map(tuple, h)) for h in (b.get('holes') or ())]
+    if not ha and not hb:
+        return shape_touch(a['shape'], b['shape'])
+    sa, sb = a['shape'], b['shape']
+    ka, kb = sa['kind'], sb['kind']
+    if ka == 'poly' and kb == 'circle' and ha:
+        return circle_poly_holes((sb['cx'], sb['cy'], sb['r']), _pts(sa), ha)
+    if ka == 'circle' and kb == 'poly' and hb:
+        return circle_poly_holes((sa['cx'], sa['cy'], sa['r']), _pts(sb), hb)
+    if ka == 'poly' and kb == 'seg' and ha:
+        return seg_poly_holes((sb['x1'], sb['y1']), (sb['x2'], sb['y2']), sb['w'], _pts(sa), ha)
+    if ka == 'seg' and kb == 'poly' and hb:
+        return seg_poly_holes((sa['x1'], sa['y1']), (sa['x2'], sa['y2']), sa['w'], _pts(sb), hb)
+    if ka == 'poly' and kb == 'poly':
+        if hb:
+            return poly_poly_holes(_pts(sa), _pts(sb), hb)
+        return poly_poly_holes(_pts(sb), _pts(sa), ha)
+    return shape_touch(sa, sb)
 
 
 def bbox(sh):

@@ -61,9 +61,9 @@ def build_carrier_pcb(project_dir: Path) -> dict:
     sch_pro = project_dir / "schematic" / "carrier" / "hpm6e80-carrier.kicad_pro"
     if sch_pro.exists():
         pro.write_text(sch_pro.read_text(encoding="utf-8"), encoding="utf-8")
-    fp_tbl = Path(r"C:\Users\zhang\AppData\Local\Programs\KiCad\10.0"
-                  r"\share\kicad\template\fp-lib-table")
-    if fp_tbl.exists():
+    from fluxpcb import env as _env
+    fp_tbl = _env.kicad_fp_lib_table()
+    if fp_tbl and fp_tbl.exists():
         shutil.copy2(fp_tbl, pcb_dir / "fp-lib-table")
     ev = {}
     if _kicad():

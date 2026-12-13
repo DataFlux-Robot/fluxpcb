@@ -114,9 +114,10 @@ def experience_cards(cards_dir: str = "",
     每卡 {outcome, hypothesis, mechanism, evidence} —— 采纳与证伪
     都入册(反例也是经验)。返回压缩行列表。"""
     import os as _os
+    from .. import env as _env
     d = Path(cards_dir or _os.environ.get(
         "FLUXNT_EXP_CARDS",
-        "E:/DATA/vscode/ZCODE/z_lab/experience_cards"))
+        str(_env.experience_store_dir() / "experience_cards")))
     out = []
     try:
         for f in sorted(d.glob("*.json"))[-max_items:]:
@@ -133,7 +134,8 @@ def experience_cards(cards_dir: str = "",
 
 _CT_CACHE = {}
 
-_SKILL_LEDGER = Path("E:/DATA/vscode/ZCODE/z_lab/skills_ledger.json")
+from .. import env as _env_mod
+_SKILL_LEDGER = _env_mod.experience_store_dir() / "skills_ledger.json"
 
 
 def skill_ledger(refs: list = None, outcome: str = "",

@@ -101,18 +101,13 @@ def _find_pcbnew_python(cli_dir: Path) -> str | None:
 
 
 def find_kicad() -> tuple[str | None, str | None]:
-    """Locate (kicad-cli, KiCad python). PATH first, then default install."""
-    import shutil
-    exe = shutil.which("kicad-cli")
-    if exe:
-        return exe, _find_pcbnew_python(Path(exe).parent)
-    for base in (r"C:\Program Files\KiCad\10.0\bin",
-                 r"C:\Users\zhang\AppData\Local\Programs\KiCad\10.0\bin",
-                 "/usr/bin", "/usr/local/bin", "/Applications/KiCad/KiCad.app/Contents/MacOS"):
-        cand = Path(base) / ("kicad-cli.exe" if "\\" in base or base[1:2] == ":" else "kicad-cli")
-        if cand.exists():
-            return str(cand), _find_pcbnew_python(cand.parent)
-    return None, None
+    """Locate (kicad-cli, KiCad python) cross-platform via fluxpcb.env."""
+    from fluxpcb import env as _env
+    cli = _env.kicad_cli()
+    py = _env.kicad_python()
+    if cli:
+        return str(cli), (str(py) if py else _find_pcbnew_python(cli.parent))
+    return None, (str(py) if py else None)
 
 
 def ensure_calibration(pcb_path: Path) -> None:

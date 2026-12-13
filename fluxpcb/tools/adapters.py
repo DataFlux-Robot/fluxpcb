@@ -47,24 +47,60 @@ class KicadCli(ToolAdapter):
         return len(re.findall(r"^\[\w+\]:", text, re.M))
 
     def erc(self, sch: Path, out_dir: Path) -> dict:
-        """Run KiCad ERC, return parsed violation count."""
+        """Run KiCad ERC (JSON format) and count error-severity violations."""
         out_dir.mkdir(parents=True, exist_ok=True)
-        rpt = out_dir / "erc.rpt"
-        r = _run([self.exe, "sch", "erc", "--exit-code-violations", "-o", str(rpt), str(sch)])
-        text = rpt.read_text(encoding="utf-8", errors="replace") if rpt.exists() else r["stdout"]
-        if r["returncode"] < 0 or ("失败" in r["stderr"] and not text):
-            return {"status": "blocked", "error": r["stderr"], "violations": None}
-        return {"status": "ok", "violations": self._parse_count(text), "raw": text[-4000:],
+        rpt = out_dir / "erc.json"
+        r = _run([self.exe, "sch", "erc", "--format", "json",
+                  "--severity-all", "-o", str(rpt), str(sch)])
+        if r["returncode"] < 0 or not rpt.exists():
+            return {"status": "blocked", "error": r["stderr"] or "no erc.json",
+                    "violations": None}
+        try:
+            data = json.loads(rpt.read_text(encoding="utf-8", errors="replace"))
+        except Exception as e:
+            return {"status": "blocked", "error": f"bad erc.json: {e}",
+                    "violations": None}
+        all_v = [v for s in (data.get("sheets") or []) for v in (s.get("violations") or [])]
+        errs = [v for v in all_v if v.get("severity") == "error" and not v.get("excluded")]
+        warns = [v for v in all_v if v.get("severity") == "warning" and not v.get("excluded")]
+        return {"status": "ok", "violations": len(errs), "warnings": len(warns),
+                "raw": json.dumps(errs[:10], ensure_ascii=False)[:4000],
                 "returncode": r["returncode"]}
 
     def drc(self, pcb: Path, out_dir: Path) -> dict:
+        """Run KiCad DRC (JSON format) and count error-severity violations + unconnected."""
         out_dir.mkdir(parents=True, exist_ok=True)
-        rpt = out_dir / "drc.rpt"
-        r = _run([self.exe, "pcb", "drc", "--exit-code-violations", "-o", str(rpt), str(pcb)])
-        text = rpt.read_text(encoding="utf-8", errors="replace") if rpt.exists() else r["stdout"]
-        if r["returncode"] < 0 or ("失败" in r["stderr"] and not text):
-            return {"status": "blocked", "error": r["stderr"], "violations": None}
-        return {"status": "ok", "violations": self._parse_count(text), "raw": text[-4000:],
+        rpt = out_dir / "drc.json"
+        r = _run([self.exe, "pcb", "drc", "--format", "json",
+                  "--severity-all", "-o", str(rpt), str(pcb)])
+        if r["returncode"] < 0 or not rpt.exists():
+            return {"status": "blocked", "error": r["stderr"] or "no drc.json",
+                    "violations": None}
+        try:
+            data = json.loads(rpt.read_text(encoding="utf-8", errors="replace"))
+        except Exception as e:
+            return {"status": "blocked", "error": f"bad drc.json: {e}",
+                    "violations": None}
+        errs = [v for v in (data.get("violations") or [])
+                if v.get("severity") == "error" and not v.get("excluded")]
+        warns = [v for v in (data.get("violations") or [])
+                 if v.get("severity") == "warning" and not v.get("excluded")]
+        unconn = [u for u in (data.get("unconnected_items") or [])
+                  if not u.get("excluded")]
+        dangling = [v for v in warns
+                    if v.get("type") in ("track_dangling", "via_dangling")]
+        warn_types: dict[str, int] = {}
+        for v in warns:
+            vt = str(v.get("type") or "unknown")
+            warn_types[vt] = warn_types.get(vt, 0) + 1
+        return {"status": "ok",
+                "violations": len(errs) + len(unconn),
+                "errors": len(errs),
+                "unconnected": len(unconn),
+                "warnings": len(warns),
+                "dangling": len(dangling),
+                "warning_types": warn_types,
+                "raw": json.dumps((errs + unconn)[:10], ensure_ascii=False)[:4000],
                 "returncode": r["returncode"]}
 
     def netlist(self, sch: Path, out_dir: Path) -> Path | None:
@@ -139,7 +175,19 @@ freerouting = Freerouting()
 
 
 def probe_all(cache_dir: Path | None = None) -> dict:
+    from fluxpcb import env as _env
+    from fluxpcb.proof import bridge as _bridge
     tools = [kicad_cli, ngspice, openems, freerouting]
     if cache_dir:
         tools.append(LCSC(cache_dir))
-    return {t.name: t.available() for t in tools}
+    out = {t.name: t.available() for t in tools}
+    if not out.get("ngspice"):
+        out["ngspice"] = _env.ngspice_library() is not None
+    if not out.get("freerouting"):
+        out["freerouting"] = (
+            _env.java_executable() is not None and _env.freerouting_jar() is not None
+        )
+    out["pcbnew"] = _env.kicad_python() is not None
+    out["lean_kernel"] = _bridge.available()
+    out["paths"] = _env.summary()
+    return out

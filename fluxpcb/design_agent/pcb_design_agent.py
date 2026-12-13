@@ -136,20 +136,85 @@ class PCBDesignAgent:
     def _plan_placement(self) -> PlacementPlan:
         """Plan component placement and corridors.
 
-        Uses existing board placement if available.
+        Extracts footprint boxes, net connectivity, and board outline. When
+        ``spec['optimize_placement']`` is enabled (or congestion zones are
+        passed back from the router), runs multi-objective SA refinement
+        (real netlist HPWL + 90-deg rotation + decoupling + edge alignment)
+        and records improved coordinates without ever worsening cost.
         """
         placements = []
         corridors = []
+        place_map: dict[str, tuple[float, float, float, str]] = {}
+        fp_sizes: dict[str, tuple[float, float]] = {}
+        nets_by_name: dict[str, list[str]] = {}
+        board_w, board_h = 50.0, 50.0
 
         if self.board:
+            try:
+                bb = self.board.GetBoardEdgesBoundingBox()
+                if bb.GetWidth() > 0 and bb.GetHeight() > 0:
+                    board_w = bb.GetWidth() / 1e6
+                    board_h = bb.GetHeight() / 1e6
+            except Exception:
+                pass
             for fp in self.board.GetFootprints():
+                ref = str(fp.GetReference())
                 pos = fp.GetPosition()
+                x_mm, y_mm = pos.x / 1e6, pos.y / 1e6
+                rot = fp.GetOrientation().AsDegrees()
+                side = 'B' if getattr(fp, 'IsFlipped', lambda: False)() else 'F'
                 placements.append({
-                    'ref': fp.GetReference(),
-                    'x': pos.x / 1e6,
-                    'y': pos.y / 1e6,
-                    'rotation': fp.GetOrientation().AsDegrees(),
+                    'ref': ref,
+                    'x': x_mm,
+                    'y': y_mm,
+                    'rotation': rot,
+                    'side': side,
                 })
+                place_map[ref] = (x_mm, y_mm, rot, side)
+                try:
+                    fbb = fp.GetBoundingBox(False, False)
+                    fp_sizes[ref] = (max(0.5, fbb.GetWidth() / 1e6),
+                                     max(0.5, fbb.GetHeight() / 1e6))
+                except Exception:
+                    fp_sizes[ref] = (2.0, 2.0)
+                for pad in fp.Pads():
+                    nn = pad.GetNetname()
+                    if nn:
+                        lst = nets_by_name.setdefault(nn, [])
+                        if ref not in lst:
+                            lst.append(ref)
+
+            # Optional Placement-Routing Co-Design refinement
+            if place_map and (self.spec.get('optimize_placement') or self.spec.get('congestion_zones')):
+                try:
+                    from ..placement import refine as sa_refine
+                    decap_refs = tuple(r for r in place_map if r.startswith('C'))
+                    edge_refs = tuple(r for r in place_map if r.startswith('J'))
+                    opt_place, c0, c1 = sa_refine(
+                        place_map,
+                        fp_sizes,
+                        board_w,
+                        board_h,
+                        edge_refs=edge_refs,
+                        decap_refs=decap_refs,
+                        nets=nets_by_name,
+                        congestion_zones=self.spec.get('congestion_zones'),
+                        iterations=int(self.spec.get('placement_iterations', 800)),
+                        allow_rotate=True,
+                        log=lambda *a, **k: None,
+                    )
+                    if c1 < c0:
+                        for p in placements:
+                            ref = p['ref']
+                            if ref in opt_place:
+                                nx, ny, nrot, nside = opt_place[ref]
+                                p['x'] = round(nx, 3)
+                                p['y'] = round(ny, 3)
+                                p['rotation'] = nrot
+                                p['side'] = nside
+                                p['sa_improved'] = True
+                except Exception:
+                    pass
 
         # Generate corridors from component positions
         if placements:

@@ -148,14 +148,15 @@ def power_drop_path(st, net, current_a, v_rail=None, source=None, sinks=None,
         if not src:
             src = [pads[0]]
     else:
-        src = [source] if source else [pads[0]]
-    if not sinks and sink_refs:
+        src = [source] if isinstance(source, str) else [pads[0]]
+    pad_sinks = [p for p in (sinks or ()) if isinstance(p, str)]
+    if not pad_sinks and sink_refs:
         sref_set = set(sink_refs)
         snk = [p for p in pads if by_id.get(p, {}).get('ref') in sref_set and p not in src]
         if not snk:
             snk = [p for p in pads if p not in src]
     else:
-        snk = list(sinks) if sinks else [p for p in pads if p not in src]
+        snk = pad_sinks if pad_sinks else [p for p in pads if p not in src]
     if not snk:
         return {'status': 'unknown', 'needed_information': ['sink pads']}
     from ..proof import geom

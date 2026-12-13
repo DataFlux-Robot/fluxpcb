@@ -88,8 +88,14 @@ class Router:
         from pathlib import Path
         net_widths_mm: dict[str, float] = {}
         diff_pairs: list[dict] = []
+        clock_nets: list[str] = []
         seen_pairs = set()
+        retry_seed = 0
         for net, dp in (dispatch_plans or {}).items():
+            if isinstance(dp.decider, dict) and dp.decider.get('retry_seed'):
+                retry_seed = max(retry_seed, int(dp.decider['retry_seed']))
+            if dp.routing_type == RoutingType.EQUAL_LENGTH:
+                clock_nets.append(net)
             if dp.routing_type == RoutingType.DIFF_PAIR and dp.diff_partner:
                 pair_key = tuple(sorted((net, dp.diff_partner)))
                 if pair_key not in seen_pairs:
@@ -109,6 +115,8 @@ class Router:
                 # (e.g. power/ground trunks from Component 4/7 lowering).
                 net_widths_mm[net] = float(dp.track_width)
 
+        seed_table = (42, 137, 271, 509)
+        order_table = ('asc', 'desc', 'shuffle', 'shuffle')
         cfg: dict[str, Any] = {
             'mode': self.config.pf_mode or 'keep',
             'time_budget_s': min(240, max(30, int(self.config.timeout_s * 0.7))),
@@ -116,6 +124,9 @@ class Router:
             'allow_vippo': bool(self.config.allow_vippo),
             'diff_pairs': diff_pairs,
             'net_widths_mm': net_widths_mm,
+            'clock_nets': clock_nets,
+            'seed': seed_table[retry_seed % len(seed_table)],
+            'net_order': order_table[retry_seed % len(order_table)],
         }
         if self.config.rules:
             cfg['rules'] = dict(self.config.rules)
@@ -161,9 +172,39 @@ class Router:
             cfg = self._lower_dispatch_to_pf_cfg(dispatch_plans, route_guide)
             pf = _rp.SixLayerPathFinder(self.board, board_path, cfg)
             res = pf.solve()
+            # P0 multi-seed / reversed-order retry when only 1..3 opens remain
+            # and time budget still allows a clean alternate-seed attempt.
+            oa = int(res.get('open_after', 0))
+            remaining_s = self.config.timeout_s - (time.time() - t0)
+            if (0 < oa <= 3 and cfg.get('mode') == 'full'
+                    and board_path.exists() and remaining_s > 20.0):
+                import pcbnew as _pcb
+                alt_trials = ((137, 'desc'), (271, 'shuffle'))
+                best_board, best_res = self.board, res
+                for alt_seed, alt_order in alt_trials:
+                    rem = self.config.timeout_s - (time.time() - t0)
+                    if rem < 15.0 or int(best_res.get('open_after', 0)) == 0:
+                        break
+                    try:
+                        cand_b = _pcb.LoadBoard(str(board_path))
+                        alt_cfg = dict(cfg)
+                        alt_cfg['seed'] = alt_seed
+                        alt_cfg['net_order'] = alt_order
+                        alt_cfg['time_budget_s'] = min(cfg['time_budget_s'], max(12, int(rem * 0.6)))
+                        cand_res = _rp.SixLayerPathFinder(cand_b, board_path, alt_cfg).solve()
+                        cand_oa = int(cand_res.get('open_after', 999))
+                        best_oa = int(best_res.get('open_after', 999))
+                        if (cand_oa < best_oa or
+                                (cand_oa == best_oa and
+                                 int(cand_res.get('vias_added', 10**9)) < int(best_res.get('vias_added', 10**9)))):
+                            best_board, best_res = cand_b, cand_res
+                            best_res['multi_seed_won'] = {'seed': alt_seed, 'net_order': alt_order}
+                    except Exception:
+                        break
+                self.board, res = best_board, best_res
+                oa = int(res.get('open_after', 0))
             elapsed = time.time() - t0
             ob = int(res.get('open_before', 0))
-            oa = int(res.get('open_after', 0))
             comp = 100.0 if ob == 0 else max(0.0, 100.0 * (ob - oa) / ob)
             return RouteResult(
                 routed=[{'engine': 'pathfinder', 'committed_nets': res.get('committed_nets', 0)}],

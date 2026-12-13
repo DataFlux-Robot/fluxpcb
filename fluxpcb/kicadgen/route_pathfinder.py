@@ -466,8 +466,9 @@ def _read_pro_rules_nm(pcb_path: Path) -> dict[str, int]:
                 out[dst] = int(round(float(rules[src]) * MM))
             except (ValueError, TypeError):
                 pass
-    # Only enforce min_hole_clearance when the project treats hole_clearance as an error
-    if sev.get("hole_clearance") == "error" and rules.get("min_hole_clearance"):
+    # Always enforce min_hole_clearance when declared (tracks must never pass
+    # through NPTH/PTH drill holes regardless of warning/error severity).
+    if rules.get("min_hole_clearance"):
         try:
             out["hole_clearance"] = int(round(float(rules["min_hole_clearance"]) * MM))
         except (ValueError, TypeError):
@@ -640,6 +641,72 @@ def _compute_net_islands(net_items):
 
 
 # ---------------------------------------------------------------- PathFinder v2
+def order_diff_pair_hops(fp_centers: dict[str, tuple[int, int]]) -> list[tuple[str, str]]:
+    """Order 2+ shared footprints along their principal geometric axis into
+    consecutive non-backtracking differential hops ``[(ref0, ref1), (ref1, ref2), ...]``.
+
+    Supports both direct point-to-point pairs (MCU -> Connector) and multi-hop
+    series topologies (MCU -> ESD/TVS or common-mode choke -> Connector).
+    """
+    refs = sorted(fp_centers.keys())
+    if len(refs) < 2:
+        return []
+    if len(refs) == 2:
+        return [(refs[0], refs[1])]
+    # Find farthest pair as chain endpoints, then project all footprints onto that axis
+    best_pair = (refs[0], refs[1])
+    best_d2 = -1
+    for i in range(len(refs)):
+        xa, ya = fp_centers[refs[i]]
+        for j in range(i + 1, len(refs)):
+            xb, yb = fp_centers[refs[j]]
+            d2 = (xb - xa) ** 2 + (yb - ya) ** 2
+            if d2 > best_d2:
+                best_d2 = d2
+                best_pair = (refs[i], refs[j])
+    x0, y0 = fp_centers[best_pair[0]]
+    x1, y1 = fp_centers[best_pair[1]]
+    dx, dy = x1 - x0, y1 - y0
+    ordered = sorted(
+        refs,
+        key=lambda r: ((fp_centers[r][0] - x0) * dx + (fp_centers[r][1] - y0) * dy, r),
+    )
+    return [(ordered[k], ordered[k + 1]) for k in range(len(ordered) - 1)]
+
+
+def plan_symmetric_via_pair(
+    mid_pt: tuple[int, int],
+    dir_vec: tuple[float, float],
+    half_cc_nm: int,
+    via_r_nm: int,
+    clear_nm: int,
+    hole_nm: int,
+    via_drill_nm: int,
+) -> tuple[tuple[int, int], tuple[int, int], list[tuple[int, int]]]:
+    """Compute matched symmetric via coordinates ``(vp, vn)`` perpendicular to
+    ``dir_vec`` plus candidate companion GND return-path stitching via sites."""
+    ux, uy = dir_vec
+    norm = math.hypot(ux, uy)
+    if norm < 1e-9:
+        ux, uy = 1.0, 0.0
+    else:
+        ux, uy = ux / norm, uy / norm
+    nx, ny = -uy, ux
+    min_sep = max(2 * half_cc_nm, 2 * via_r_nm + clear_nm + 10_000, via_drill_nm + hole_nm + 10_000)
+    half_sep = (min_sep + 1) // 2
+    mx, my = mid_pt
+    vp = (int(round(mx + nx * half_sep)), int(round(my + ny * half_sep)))
+    vn = (int(round(mx - nx * half_sep)), int(round(my - ny * half_sep)))
+    gnd_off = half_sep + 2 * via_r_nm + clear_nm + 40_000
+    gnd_cands = [
+        (int(round(mx + nx * gnd_off)), int(round(my + ny * gnd_off))),
+        (int(round(mx - nx * gnd_off)), int(round(my - ny * gnd_off))),
+        (int(round(mx + ux * gnd_off)), int(round(my + uy * gnd_off))),
+        (int(round(mx - ux * gnd_off)), int(round(my - uy * gnd_off))),
+    ]
+    return vp, vn, gnd_cands
+
+
 class SixLayerPathFinder:
     """6-layer fanout-aware PathFinder + exact-nm legalizer + bounded rip-and-swap."""
 
@@ -652,6 +719,10 @@ class SixLayerPathFinder:
         self.max_iters = int(cfg.get("max_iters", 26))
         self.mode = str(cfg.get("mode", "keep")).lower()
         self.allow_vippo = cfg.get("allow_vippo", "auto")
+        self.rng_seed = int(cfg.get("seed", 42))
+        self.net_order = str(cfg.get("net_order", "asc")).lower()
+        self.clock_3w_nets = set(cfg.get("clock_nets") or ())
+        self.clock_3w_enabled = bool(cfg.get("clock_3w_spacing", False))
 
         self.lids = list(board.GetEnabledLayers().CuStack())
         self.nl = len(self.lids)
@@ -728,6 +799,9 @@ class SixLayerPathFinder:
             for pat, cv in nc_pats:
                 if _fnm.fnmatchcase(nm, pat):
                     c_ov = max(c_ov, cv)
+            if self.clock_3w_enabled and nm in self.clock_3w_nets:
+                # 3W high-speed clock spacing rule (capped so fine-pitch escape remains legal)
+                c_ov = max(c_ov, min(2 * self.track_w_nm, 260_000))
             if c_ov > self.clear_nm:
                 self.net_clear_nm[nc] = c_ov + 5_000
         hole_clr_raw = _pick_rule("hole_clearance", 0, allow_zero=True)
@@ -1061,6 +1135,11 @@ class SixLayerPathFinder:
                     if drill > 0:
                         self.exact.add_hole(px, py, drill, 0, is_pth=False, owner="fixed")
                         self._rasterize_fixed_hole(px, py, drill)
+                        # Block copper routing through NPTH drill holes on ALL layers!
+                        extra_h = max(0, self.hole_clear_nm - self.safe_clear_nm)
+                        self._rasterize_fixed_shape(
+                            self.all_li, (1, px, py, drill // 2 + extra_h), -1, mark_via=True
+                        )
                     continue
                 lays = tuple(self.lid_to_i[l] for l in self.lids if pad.IsOnLayer(l))
                 if not lays:
@@ -1256,7 +1335,7 @@ class SixLayerPathFinder:
             via_pad=self.via_diam_nm / MM,
             via_drill=self.via_drill_nm / MM,
             hole_to_hole=(self.hole_nm + 4_000) / MM,
-            power_stub_w=max(self.track_w_nm / MM, 0.13),
+            power_stub_w=max(self.track_w_nm / MM, 0.25),
         )
         n_lower = max(1, self.nl - 1 - len(self.zone_layers - {self.f_i}))
         rep = bes.run(str(self.pcb_path), ref=bg["ref"], n_lower=n_lower,
@@ -1557,10 +1636,18 @@ class SixLayerPathFinder:
                        max_expansions: int = 120_000):
         if not src_nodes or not goal_set:
             return None
-        gxs = [g[1] for g in goal_set]
-        gys = [g[2] for g in goal_set]
-        gx_min, gx_max = min(gxs), max(gxs)
-        gy_min, gy_max = min(gys), max(gys)
+        # Spatially bucket goal anchors so large multi-pad trees (e.g. 5V)
+        # keep a sharp admissible octile heuristic instead of collapsing a
+        # board-wide bounding box to 0 (which degraded A* into blind BFS).
+        buckets: dict[tuple[int, int], tuple[int, int]] = {}
+        for g in goal_set:
+            bk = (g[1] >> 3, g[2] >> 3)
+            if bk not in buckets:
+                buckets[bk] = (g[1], g[2])
+        goal_pts = list(buckets.values())
+        if len(goal_pts) > 24:
+            step = max(1, len(goal_pts) // 24)
+            goal_pts = goal_pts[::step]
 
         nx, ny, nl = self.nx, self.ny, self.nl
         f_own = self.fixed_owner
@@ -1576,12 +1663,28 @@ class SixLayerPathFinder:
         ZONE_PEN = 25.0
         H_WEIGHT = 1.15
 
-        def heur(gx: int, gy: int) -> float:
-            dx = gx_min - gx if gx < gx_min else (gx - gx_max if gx > gx_max else 0)
-            dy = gy_min - gy if gy < gy_min else (gy - gy_max if gy > gy_max else 0)
-            if dx < dy:
-                return H_WEIGHT * (dy + 0.4142 * dx)
-            return H_WEIGHT * (dx + 0.4142 * dy)
+        if len(goal_pts) == 1:
+            gxs = [g[1] for g in goal_set]
+            gys = [g[2] for g in goal_set]
+            gx_min, gx_max = min(gxs), max(gxs)
+            gy_min, gy_max = min(gys), max(gys)
+
+            def heur(gx: int, gy: int) -> float:
+                dx = gx_min - gx if gx < gx_min else (gx - gx_max if gx > gx_max else 0)
+                dy = gy_min - gy if gy < gy_min else (gy - gy_max if gy > gy_max else 0)
+                if dx < dy:
+                    return H_WEIGHT * (dy + 0.4142 * dx)
+                return H_WEIGHT * (dx + 0.4142 * dy)
+        else:
+            def heur(gx: int, gy: int) -> float:
+                best = 1e18
+                for ax, ay in goal_pts:
+                    dx = gx - ax if gx >= ax else ax - gx
+                    dy = gy - ay if gy >= ay else ay - gy
+                    d = (dy + 0.4142 * dx) if dx < dy else (dx + 0.4142 * dy)
+                    if d < best:
+                        best = d
+                return H_WEIGHT * best
 
         heap = []
         gscore = {}
@@ -1658,6 +1761,11 @@ class SixLayerPathFinder:
                     v_cost = VIA_BASE * (1.0 + vhist[idx]) * (1.0 + pfac * vo)
                     for li2 in range(nl):
                         if li2 == li:
+                            continue
+                        # Preserve solid inner reference/power planes during soft
+                        # PathFinder negotiation when >=3 signal layers exist
+                        if (not strict and li2 in self.plane_layer_nets
+                                and (nl - len(self.plane_layer_nets)) >= 3):
                             continue
                         v = (li2, gx, gy)
                         fo2 = f_own[li2][idx]
@@ -2017,7 +2125,8 @@ class SixLayerPathFinder:
                 self._restore_net(bnm, rec)
         return False
 
-    def _rescue_single_island_via(self, nc: int, items: list, isl: list[int]) -> bool:
+    def _rescue_single_island_via(self, nc: int, items: list, isl: list[int],
+                                  stub_w_nm: int | None = None) -> bool:
         """Place a clean fanout via (VIPPO if allowed on BGA, outward stub+via,
         or pocket-BFS via inside the island's reachable single-layer corridor)."""
         if any(len(items[i][1]) > 1 for i in isl):
@@ -2034,7 +2143,13 @@ class SixLayerPathFinder:
             ox_d, oy_d = meta["out_dir"]
             dirs = [(ox_d, oy_d), (-oy_d, ox_d), (oy_d, -ox_d), (-ox_d, -oy_d),
                     (1, 1), (1, -1), (-1, 1), (-1, -1)]
-            for dist_um in (600_000, 800_000, 1_000_000, 1_200_000, 1_500_000):
+            w_cands = [self.track_w_nm]
+            if stub_w_nm and stub_w_nm > self.track_w_nm:
+                w_cands = sorted(
+                    {w for w in (stub_w_nm, 260_000, self.track_w_nm) if w >= self.track_w_nm},
+                    reverse=True,
+                )
+            for dist_um in (566_000, 600_000, 800_000, 1_000_000, 1_200_000, 1_500_000):
                 for dx, dy in dirs:
                     norm = math.hypot(dx, dy)
                     vx = int(round(cx + dx / norm * dist_um))
@@ -2042,11 +2157,16 @@ class SixLayerPathFinder:
                     ok_v, _ = self.exact.via_clear(vx, vy, self.via_r_nm, self.via_drill_nm, nc)
                     if not ok_v:
                         continue
-                    ok_s, _ = self.exact.seg_clear(cx, cy, vx, vy, self.track_w_nm, meta["layers"][0], nc)
-                    if not ok_s:
+                    chosen_w = None
+                    for sw in w_cands:
+                        ok_s, _ = self.exact.seg_clear(cx, cy, vx, vy, sw, meta["layers"][0], nc)
+                        if ok_s:
+                            chosen_w = sw
+                            break
+                    if chosen_w is None:
                         continue
                     if self._emit_fixed_via(vx, vy, nc):
-                        self._emit_fixed_seg(cx, cy, vx, vy, self.track_w_nm, meta["layers"][0], nc)
+                        self._emit_fixed_seg(cx, cy, vx, vy, chosen_w, meta["layers"][0], nc)
                         self.fanout_vias += 1
                         self.fanout_segs += 1
                         return True
@@ -2198,7 +2318,8 @@ class SixLayerPathFinder:
                 self._restore_net(bnm, rec)
         return None
 
-    def _route_power_net_incremental(self, nm: str, nc: int) -> int:
+    def _route_power_net_incremental(self, nm: str, nc: int,
+                                     deadline: float | None = None) -> int:
         """Route multi-island power nets (5V, 3V3, GND) incrementally one
         branch at a time (Prim MST order) after signals are locked.
 
@@ -2207,9 +2328,10 @@ class SixLayerPathFinder:
         """
         owner = f"net:{nm}"
         closed_total = 0
+        dl = deadline if deadline is not None else (self.t0 + self.time_budget)
 
         for _pass in range(2):
-            if time.time() - self.t0 > self.time_budget:
+            if time.time() > dl:
                 break
             items = self.net_items_map.get(nc, [])
             isls = _compute_net_islands(items)
@@ -2236,7 +2358,7 @@ class SixLayerPathFinder:
             cents = {i: cent(ports_list[i], isls[i]) for i in remaining}
             progressed = False
 
-            while remaining and time.time() - self.t0 < self.time_budget:
+            while remaining and time.time() < dl:
                 # Pick remaining island closest to current tree (Prim MST!)
                 t_keys = list(tree_ports.keys())
                 if not t_keys:
@@ -2490,6 +2612,8 @@ class SixLayerPathFinder:
         halo = self._disk_offsets(extra_r) if extra_r > 0 else [(0, 0)]
 
         def cell_ok(x: int, y: int) -> bool:
+            near_end = ((abs(x - sx) <= 2 and abs(y - sy) <= 2)
+                        or (abs(x - gx) <= 2 and abs(y - gy) <= 2))
             if (x == sx and y == sy) or (x == gx and y == gy):
                 return True
             for dx, dy in halo:
@@ -2497,8 +2621,12 @@ class SixLayerPathFinder:
                 if x2 < 1 or y2 < 1 or x2 >= nx - 1 or y2 >= ny - 1:
                     return False
                 fo = f_own[y2 * nx + x2]
-                if fo != 0 and fo != nc_p and fo != nc_n:
-                    return False
+                if near_end:
+                    if fo != 0 and fo != nc_p and fo != nc_n:
+                        return False
+                else:
+                    if fo != 0:
+                        return False
             return True
 
         ok_cache: dict[tuple[int, int], bool] = {}
@@ -2894,7 +3022,8 @@ class SixLayerPathFinder:
             # Bridge duplicate pads on same footprint first (e.g. USB-C A6/B6, A7/B7)
             self._bridge_same_fp_diff_pads(nc_p, nc_n, pref_layers[0], self.track_w_nm)
 
-            # Group pads by footprint to find the two endpoints of the diff pair
+            # Group pads by footprint to find all hops along the diff pair
+            # (supports 2-endpoint AND multi-hop series topologies like MCU -> TVS -> J10)
             fp_p = defaultdict(list)
             fp_n = defaultdict(list)
             for it in self.net_items_map.get(nc_p, ()):
@@ -2906,127 +3035,144 @@ class SixLayerPathFinder:
             shared_fps = sorted(set(fp_p) & set(fp_n))
             if len(shared_fps) < 2:
                 continue
-            ref_a, ref_b = shared_fps[0], shared_fps[1]
+            fp_centers = {
+                ref: (
+                    sum(m["cx"] for m in fp_p[ref] + fp_n[ref]) // len(fp_p[ref] + fp_n[ref]),
+                    sum(m["cy"] for m in fp_p[ref] + fp_n[ref]) // len(fp_p[ref] + fp_n[ref]),
+                )
+                for ref in shared_fps
+            }
+            hops = order_diff_pair_hops(fp_centers)
+            for hop_idx, (ref_a, ref_b) in enumerate(hops):
+                ca = fp_centers[ref_a]
+                cb = fp_centers[ref_b]
+                cands_a = sorted(
+                    [(p_, n_) for p_ in fp_p[ref_a] for n_ in fp_n[ref_a]],
+                    key=lambda pn: (math.hypot(pn[0]["cx"] - pn[1]["cx"], pn[0]["cy"] - pn[1]["cy"]),
+                                    math.hypot(pn[0]["cx"] - cb[0], pn[0]["cy"] - cb[1]))
+                )[:4]
+                cands_b = sorted(
+                    [(p_, n_) for p_ in fp_p[ref_b] for n_ in fp_n[ref_b]],
+                    key=lambda pn: (math.hypot(pn[0]["cx"] - pn[1]["cx"], pn[0]["cy"] - pn[1]["cy"]),
+                                    math.hypot(pn[0]["cx"] - ca[0], pn[0]["cy"] - ca[1]))
+                )[:4]
 
-            # Build sorted candidate adjacent (pa, na) pad pairs on each footprint
-            ca = (sum(m["cx"] for m in fp_p[ref_a] + fp_n[ref_a]) // len(fp_p[ref_a] + fp_n[ref_a]),
-                  sum(m["cy"] for m in fp_p[ref_a] + fp_n[ref_a]) // len(fp_p[ref_a] + fp_n[ref_a]))
-            cb = (sum(m["cx"] for m in fp_p[ref_b] + fp_n[ref_b]) // len(fp_p[ref_b] + fp_n[ref_b]),
-                  sum(m["cy"] for m in fp_p[ref_b] + fp_n[ref_b]) // len(fp_p[ref_b] + fp_n[ref_b]))
-            cands_a = sorted(
-                [(p_, n_) for p_ in fp_p[ref_a] for n_ in fp_n[ref_a]],
-                key=lambda pn: (math.hypot(pn[0]["cx"] - pn[1]["cx"], pn[0]["cy"] - pn[1]["cy"]),
-                                math.hypot(pn[0]["cx"] - cb[0], pn[0]["cy"] - cb[1]))
-            )[:4]
-            cands_b = sorted(
-                [(p_, n_) for p_ in fp_p[ref_b] for n_ in fp_n[ref_b]],
-                key=lambda pn: (math.hypot(pn[0]["cx"] - pn[1]["cx"], pn[0]["cy"] - pn[1]["cy"]),
-                                math.hypot(pn[0]["cx"] - ca[0], pn[0]["cy"] - ca[1]))
-            )[:4]
-
-            routed_ok = False
-            for li in pref_layers:
-                for pa, na in cands_a:
-                    if li not in pa["layers"] or li not in na["layers"]:
-                        continue
-                    esc_a_list = self._find_diff_escape_pair(pa, na, li, nc_p, nc_n, w_nm, cc_nm, cb)
-                    if not esc_a_list:
-                        continue
-                    for pb, nb in cands_b:
-                        if li not in pb["layers"] or li not in nb["layers"]:
+                routed_ok = False
+                hop_t0 = time.time()
+                for li in pref_layers:
+                    if time.time() - hop_t0 > 4.0:
+                        break
+                    for pa, na in cands_a:
+                        if time.time() - hop_t0 > 4.0:
+                            break
+                        if li not in pa["layers"] or li not in na["layers"]:
                             continue
-                        esc_b_list = self._find_diff_escape_pair(pb, nb, li, nc_p, nc_n, w_nm, cc_nm, ca)
-                        if not esc_b_list:
+                        esc_a_list = self._find_diff_escape_pair(pa, na, li, nc_p, nc_n, w_nm, cc_nm, cb)
+                        if not esc_a_list:
                             continue
-                        env_margins = (
-                            half_cc + w_nm // 2 + self.safe_clear_nm + int(0.45 * half_cc) + self.grid_nm,
-                            half_cc + w_nm // 2 + self.safe_clear_nm + self.grid_nm,
-                        )
-                        for env_r in env_margins:
-                            for (p_esc_a, n_esc_a, pa_e, na_e) in esc_a_list[:4]:
-                                for (p_esc_b, n_esc_b, pb_e, nb_e) in esc_b_list[:4]:
-                                    mid_a = ((pa_e[0] + na_e[0]) // 2, (pa_e[1] + na_e[1]) // 2)
-                                    mid_b = ((pb_e[0] + nb_e[0]) // 2, (pb_e[1] + nb_e[1]) // 2)
-                                    grid_c = self._coupled_centerline_astar(li, nc_p, nc_n, mid_a, mid_b, env_r)
-                                    if not grid_c or len(grid_c) < 2:
-                                        continue
-                                    c_pts = self._smooth_grid_xy(grid_c)
-                                    # Align start/end of centerline smoothly to exact mid_a / mid_b
-                                    if len(c_pts) >= 2:
-                                        c_pts[0] = mid_a
-                                        c_pts[-1] = mid_b
-                                    poly_plus = self._offset_polyline_nm(c_pts, +half_cc)
-                                    poly_minus = self._offset_polyline_nm(c_pts, -half_cc)
+                        for pb, nb in cands_b:
+                            if time.time() - hop_t0 > 4.0:
+                                break
+                            if li not in pb["layers"] or li not in nb["layers"]:
+                                continue
+                            esc_b_list = self._find_diff_escape_pair(pb, nb, li, nc_p, nc_n, w_nm, cc_nm, ca)
+                            if not esc_b_list:
+                                continue
+                            env_margins = (
+                                half_cc + w_nm // 2 + self.safe_clear_nm + int(0.45 * half_cc) + self.grid_nm,
+                                half_cc + w_nm // 2 + self.safe_clear_nm + self.grid_nm,
+                                half_cc + w_nm // 2 + self.safe_clear_nm + self.grid_nm // 2,
+                            )
+                            for env_r in env_margins:
+                                for (p_esc_a, n_esc_a, pa_e, na_e) in esc_a_list[:4]:
+                                    for (p_esc_b, n_esc_b, pb_e, nb_e) in esc_b_list[:4]:
+                                        if time.time() - hop_t0 > 4.0:
+                                            break
+                                        mid_a = ((pa_e[0] + na_e[0]) // 2, (pa_e[1] + na_e[1]) // 2)
+                                        mid_b = ((pb_e[0] + nb_e[0]) // 2, (pb_e[1] + nb_e[1]) // 2)
+                                        grid_c = self._coupled_centerline_astar(li, nc_p, nc_n, mid_a, mid_b, env_r)
+                                        if not grid_c or len(grid_c) < 2:
+                                            continue
+                                        c_pts = self._smooth_grid_xy(grid_c)
+                                        if len(c_pts) >= 2:
+                                            c_pts[0] = mid_a
+                                            c_pts[-1] = mid_b
+                                        poly_plus = self._offset_polyline_nm(c_pts, +half_cc)
+                                        poly_minus = self._offset_polyline_nm(c_pts, -half_cc)
 
-                                    # Choose non-crossing polarity matching pad entry/exit sides!
-                                    d_direct = (math.hypot(pa_e[0] - poly_plus[0][0], pa_e[1] - poly_plus[0][1]) +
-                                                math.hypot(na_e[0] - poly_minus[0][0], na_e[1] - poly_minus[0][1]) +
-                                                math.hypot(pb_e[0] - poly_plus[-1][0], pb_e[1] - poly_plus[-1][1]) +
-                                                math.hypot(nb_e[0] - poly_minus[-1][0], nb_e[1] - poly_minus[-1][1]))
-                                    d_swap = (math.hypot(pa_e[0] - poly_minus[0][0], pa_e[1] - poly_minus[0][1]) +
-                                              math.hypot(na_e[0] - poly_plus[0][0], na_e[1] - poly_plus[0][1]) +
-                                              math.hypot(pb_e[0] - poly_minus[-1][0], pb_e[1] - poly_minus[-1][1]) +
-                                              math.hypot(nb_e[0] - poly_plus[-1][0], nb_e[1] - poly_plus[-1][1]))
-                                    p_trunk, n_trunk = (poly_plus, poly_minus) if d_direct <= d_swap else (poly_minus, poly_plus)
+                                        d_direct = (math.hypot(pa_e[0] - poly_plus[0][0], pa_e[1] - poly_plus[0][1]) +
+                                                    math.hypot(na_e[0] - poly_minus[0][0], na_e[1] - poly_minus[0][1]) +
+                                                    math.hypot(pb_e[0] - poly_plus[-1][0], pb_e[1] - poly_plus[-1][1]) +
+                                                    math.hypot(nb_e[0] - poly_minus[-1][0], nb_e[1] - poly_minus[-1][1]))
+                                        d_swap = (math.hypot(pa_e[0] - poly_minus[0][0], pa_e[1] - poly_minus[0][1]) +
+                                                  math.hypot(na_e[0] - poly_plus[0][0], na_e[1] - poly_plus[0][1]) +
+                                                  math.hypot(pb_e[0] - poly_minus[-1][0], pb_e[1] - poly_minus[-1][1]) +
+                                                  math.hypot(nb_e[0] - poly_plus[-1][0], nb_e[1] - poly_plus[-1][1]))
+                                        orientations = (
+                                            ((poly_plus, poly_minus), (poly_minus, poly_plus))
+                                            if d_direct <= d_swap else
+                                            ((poly_minus, poly_plus), (poly_plus, poly_minus))
+                                        )
+                                        chosen = None
+                                        for p_trunk, n_trunk in orientations:
+                                            p_segs = list(p_esc_a) + [(pa_e, p_trunk[0], w_nm)]
+                                            for k in range(len(p_trunk) - 1):
+                                                p_segs.append((p_trunk[k], p_trunk[k + 1], w_nm))
+                                            p_segs.append((p_trunk[-1], pb_e, w_nm))
+                                            for a_, b_, sw_ in reversed(p_esc_b):
+                                                p_segs.append((b_, a_, sw_))
 
-                                    p_segs = list(p_esc_a) + [(pa_e, p_trunk[0], w_nm)]
-                                    for k in range(len(p_trunk) - 1):
-                                        p_segs.append((p_trunk[k], p_trunk[k + 1], w_nm))
-                                    p_segs.append((p_trunk[-1], pb_e, w_nm))
-                                    # Reverse b escape chain so segments walk pb_e -> pb
-                                    for a_, b_, sw_ in reversed(p_esc_b):
-                                        p_segs.append((b_, a_, sw_))
+                                            n_segs = list(n_esc_a) + [(na_e, n_trunk[0], w_nm)]
+                                            for k in range(len(n_trunk) - 1):
+                                                n_segs.append((n_trunk[k], n_trunk[k + 1], w_nm))
+                                            n_segs.append((n_trunk[-1], nb_e, w_nm))
+                                            for a_, b_, sw_ in reversed(n_esc_b):
+                                                n_segs.append((b_, a_, sw_))
 
-                                    n_segs = list(n_esc_a) + [(na_e, n_trunk[0], w_nm)]
-                                    for k in range(len(n_trunk) - 1):
-                                        n_segs.append((n_trunk[k], n_trunk[k + 1], w_nm))
-                                    n_segs.append((n_trunk[-1], nb_e, w_nm))
-                                    for a_, b_, sw_ in reversed(n_esc_b):
-                                        n_segs.append((b_, a_, sw_))
+                                            p_segs = [(a_, b_, sw_) for a_, b_, sw_ in p_segs if a_ != b_]
+                                            n_segs = [(a_, b_, sw_) for a_, b_, sw_ in n_segs if a_ != b_]
+                                            if not all(self.exact.seg_clear(a_[0], a_[1], b_[0], b_[1], sw_, li, nc_p)[0]
+                                                       for a_, b_, sw_ in p_segs):
+                                                continue
+                                            if not all(self.exact.seg_clear(a_[0], a_[1], b_[0], b_[1], sw_, li, nc_n)[0]
+                                                       for a_, b_, sw_ in n_segs):
+                                                continue
+                                            if not self._chains_pn_clear(p_segs, n_segs):
+                                                continue
+                                            chosen = (p_segs, n_segs)
+                                            break
+                                        if chosen is None:
+                                            continue
+                                        p_segs, n_segs = chosen
 
-                                    # Exact-nm check of P against fixed board, N against fixed board, AND P against N!
-                                    p_segs = [(a_, b_, sw_) for a_, b_, sw_ in p_segs if a_ != b_]
-                                    n_segs = [(a_, b_, sw_) for a_, b_, sw_ in n_segs if a_ != b_]
-                                    if not all(self.exact.seg_clear(a_[0], a_[1], b_[0], b_[1], sw_, li, nc_p)[0]
-                                               for a_, b_, sw_ in p_segs):
-                                        continue
-                                    if not all(self.exact.seg_clear(a_[0], a_[1], b_[0], b_[1], sw_, li, nc_n)[0]
-                                               for a_, b_, sw_ in n_segs):
-                                        continue
-                                    if not self._chains_pn_clear(p_segs, n_segs):
-                                        continue
+                                        p_recs, n_recs = [], []
+                                        tag = f"dp{dp_idx}_h{hop_idx}"
+                                        for k_s, (a_, b_, sw_) in enumerate(p_segs):
+                                            own = f"{tag}_p_{k_s}"
+                                            obj = self._emit_seg_raw(a_[0], a_[1], b_[0], b_[1], sw_, li, nc_p,
+                                                                     owner=own, mark_fixed_grid=True)
+                                            if obj is not None:
+                                                p_recs.append((obj, a_[0], a_[1], b_[0], b_[1], sw_, own))
+                                        for k_s, (a_, b_, sw_) in enumerate(n_segs):
+                                            own = f"{tag}_n_{k_s}"
+                                            obj = self._emit_seg_raw(a_[0], a_[1], b_[0], b_[1], sw_, li, nc_n,
+                                                                     owner=own, mark_fixed_grid=True)
+                                            if obj is not None:
+                                                n_recs.append((obj, a_[0], a_[1], b_[0], b_[1], sw_, own))
 
-                                    # Commit P and N with individual segment owners so meander tuner can edit cleanly!
-                                    p_recs, n_recs = [], []
-                                    for k_s, (a_, b_, sw_) in enumerate(p_segs):
-                                        own = f"dp{dp_idx}_p_{k_s}"
-                                        obj = self._emit_seg_raw(a_[0], a_[1], b_[0], b_[1], sw_, li, nc_p,
-                                                                 owner=own, mark_fixed_grid=True)
-                                        if obj is not None:
-                                            p_recs.append((obj, a_[0], a_[1], b_[0], b_[1], sw_, own))
-                                    for k_s, (a_, b_, sw_) in enumerate(n_segs):
-                                        own = f"dp{dp_idx}_n_{k_s}"
-                                        obj = self._emit_seg_raw(a_[0], a_[1], b_[0], b_[1], sw_, li, nc_n,
-                                                                 owner=own, mark_fixed_grid=True)
-                                        if obj is not None:
-                                            n_recs.append((obj, a_[0], a_[1], b_[0], b_[1], sw_, own))
-
-                                    # Tune exact meander length matching (tight <=0.35mm target)!
-                                    mstat = self._tune_diff_pair_meander(
-                                        dp.get("name", f"{p_name}/{n_name}"), nc_p, nc_n, li,
-                                        w_nm, s_nm, min(max_skew_nm, 350_000), p_recs, n_recs)
-                                    mstat["layer"] = self.board.GetLayerName(self.lids[li])
-                                    mstat["w_mm"] = round(w_nm / MM, 3)
-                                    mstat["s_mm"] = round(s_nm / MM, 3)
-                                    mstat["vias"] = 0
-                                    self.diff_pair_stats.append(mstat)
-
-                                    if len(_compute_net_islands(self.net_items_map[nc_p])) < 2:
-                                        closed_nets.add(p_name)
-                                    if len(_compute_net_islands(self.net_items_map[nc_n])) < 2:
-                                        closed_nets.add(n_name)
-                                    routed_ok = True
-                                    break
+                                        mstat = self._tune_diff_pair_meander(
+                                            dp.get("name", f"{p_name}/{n_name}"), nc_p, nc_n, li,
+                                            w_nm, s_nm, min(max_skew_nm, 350_000), p_recs, n_recs)
+                                        mstat["layer"] = self.board.GetLayerName(self.lids[li])
+                                        mstat["hop"] = f"{ref_a}->{ref_b}"
+                                        mstat["w_mm"] = round(w_nm / MM, 3)
+                                        mstat["s_mm"] = round(s_nm / MM, 3)
+                                        mstat["vias"] = 0
+                                        self.diff_pair_stats.append(mstat)
+                                        routed_ok = True
+                                        break
+                                    if routed_ok:
+                                        break
                                 if routed_ok:
                                     break
                             if routed_ok:
@@ -3035,9 +3181,92 @@ class SixLayerPathFinder:
                             break
                     if routed_ok:
                         break
-                if routed_ok:
-                    break
+
+                # Symmetric layer-transition fallback (matched via pair + GND return stitching via)
+                if not routed_ok and len(pref_layers) >= 2 and cands_a and cands_b:
+                    routed_ok = self._route_diff_hop_symmetric_vias(
+                        dp_idx, hop_idx, dp, ref_a, ref_b,
+                        cands_a[0], cands_b[0], nc_p, nc_n,
+                        pref_layers[0], pref_layers[1], w_nm, s_nm, half_cc,
+                    )
+
+            if len(_compute_net_islands(self.net_items_map[nc_p])) < 2:
+                closed_nets.add(p_name)
+            if len(_compute_net_islands(self.net_items_map[nc_n])) < 2:
+                closed_nets.add(n_name)
         return closed_nets
+
+    def _route_diff_hop_symmetric_vias(
+        self, dp_idx: int, hop_idx: int, dp: dict, ref_a: str, ref_b: str,
+        pair_a: tuple, pair_b: tuple, nc_p: int, nc_n: int,
+        li_a: int, li_b: int, w_nm: int, s_nm: int, half_cc: int,
+    ) -> bool:
+        """Fallback coupled hop across two signal layers using a matched
+        symmetric via pair (via_diff == 0) + optional companion GND return via."""
+        pa, na = pair_a
+        pb, nb = pair_b
+        if li_a not in pa["layers"] or li_a not in na["layers"]:
+            return False
+        if li_b not in pb["layers"] or li_b not in nb["layers"]:
+            return False
+        mid_a = ((pa["cx"] + na["cx"]) // 2, (pa["cy"] + na["cy"]) // 2)
+        mid_b = ((pb["cx"] + nb["cx"]) // 2, (pb["cy"] + nb["cy"]) // 2)
+        mid_t = ((mid_a[0] + mid_b[0]) // 2, (mid_a[1] + mid_b[1]) // 2)
+        dir_v = (float(mid_b[0] - mid_a[0]), float(mid_b[1] - mid_a[1]))
+        vp, vn, gnd_cands = plan_symmetric_via_pair(
+            mid_t, dir_v, half_cc, self.via_r_nm, self.safe_clear_nm,
+            self.hole_nm, self.via_drill_nm,
+        )
+        if not self.exact.via_clear(vp[0], vp[1], self.via_r_nm, self.via_drill_nm, nc_p)[0]:
+            return False
+        if not self.exact.via_clear(vn[0], vn[1], self.via_r_nm, self.via_drill_nm, nc_n)[0]:
+            return False
+        # Check P/N segments on li_a (pa->vp, na->vn) and li_b (vp->pb, vn->nb)
+        pa_pt, na_pt = (pa["cx"], pa["cy"]), (na["cx"], na["cy"])
+        pb_pt, nb_pt = (pb["cx"], pb["cy"]), (nb["cx"], nb["cy"])
+        if (math.hypot(pa_pt[0] - vn[0], pa_pt[1] - vn[1]) + math.hypot(na_pt[0] - vp[0], na_pt[1] - vp[1]) <
+                math.hypot(pa_pt[0] - vp[0], pa_pt[1] - vp[1]) + math.hypot(na_pt[0] - vn[0], na_pt[1] - vn[1])):
+            vp, vn = vn, vp
+        segs_a_p = [(pa_pt, vp, w_nm)]
+        segs_a_n = [(na_pt, vn, w_nm)]
+        segs_b_p = [(vp, pb_pt, w_nm)]
+        segs_b_n = [(vn, nb_pt, w_nm)]
+        for li_chk, ps, ns in ((li_a, segs_a_p, segs_a_n), (li_b, segs_b_p, segs_b_n)):
+            if not all(self.exact.seg_clear(a_[0], a_[1], b_[0], b_[1], sw_, li_chk, nc_p)[0] for a_, b_, sw_ in ps):
+                return False
+            if not all(self.exact.seg_clear(a_[0], a_[1], b_[0], b_[1], sw_, li_chk, nc_n)[0] for a_, b_, sw_ in ns):
+                return False
+            if not self._chains_pn_clear(ps, ns):
+                return False
+        tag = f"dp{dp_idx}_h{hop_idx}_sym"
+        self._emit_via_raw(vp[0], vp[1], nc_p, owner=f"{tag}_vp", mark_fixed_grid=True)
+        self._emit_via_raw(vn[0], vn[1], nc_n, owner=f"{tag}_vn", mark_fixed_grid=True)
+        for li_c, ps, ns in ((li_a, segs_a_p, segs_a_n), (li_b, segs_b_p, segs_b_n)):
+            for k, (a_, b_, sw_) in enumerate(ps):
+                self._emit_seg_raw(a_[0], a_[1], b_[0], b_[1], sw_, li_c, nc_p,
+                                   owner=f"{tag}_p_{li_c}_{k}", mark_fixed_grid=True)
+            for k, (a_, b_, sw_) in enumerate(ns):
+                self._emit_seg_raw(a_[0], a_[1], b_[0], b_[1], sw_, li_c, nc_n,
+                                   owner=f"{tag}_n_{li_c}_{k}", mark_fixed_grid=True)
+        # Companion GND return-path stitching via (best-effort when GND exists & clear)
+        gnd_nc = self.code_by_name.get("GND")
+        stitch_added = 0
+        if gnd_nc:
+            for gx, gy in gnd_cands:
+                if self.exact.via_clear(gx, gy, self.via_r_nm, self.via_drill_nm, gnd_nc)[0]:
+                    self._emit_via_raw(gx, gy, gnd_nc, owner=f"{tag}_gnd", mark_fixed_grid=True)
+                    stitch_added = 1
+                    break
+        self.diff_pair_stats.append({
+            "name": dp.get("name", f"{dp.get('p')}/{dp.get('n')}"),
+            "hop": f"{ref_a}->{ref_b}",
+            "layer": f"{self.board.GetLayerName(self.lids[li_a])}->{self.board.GetLayerName(self.lids[li_b])}",
+            "w_mm": round(w_nm / MM, 3),
+            "s_mm": round(s_nm / MM, 3),
+            "vias": 2,
+            "gnd_stitch_vias": stitch_added,
+        })
+        return True
 
     # ---- Phase 7: Exact-nm Power Trunk Widening + Automatic Local Neck-Down
     def run_power_widening(self) -> int:
@@ -3045,14 +3274,21 @@ class SixLayerPathFinder:
         (e.g. 5V -> 0.45-0.50mm, 3V3/GND -> 0.35mm), automatically splitting long
         segments with short local neck-downs near fine-pitch BGA/LGA pads so
         ExactBoard guarantees ZERO new clearance or edge violations."""
-        if not self.net_widths_nm:
+        # Also ensure plane-backed power rails (e.g. 3V3, GND) have a wide
+        # default trunk/stub target so LDO & BGA power stubs stay <= 60 A/mm2.
+        width_targets = dict(self.net_widths_nm)
+        for pnet in set(self.plane_layer_nets.values()):
+            pnc = self.code_by_name.get(pnet)
+            if pnc:
+                width_targets[pnc] = max(width_targets.get(pnc, 0), 350_000)
+        if not width_targets:
             return 0
         widened = 0
         for t in list(self.board.GetTracks()):
             if t.Type() == pcbnew.PCB_VIA_T:
                 continue
             nc = int(t.GetNetCode())
-            target_w = self.net_widths_nm.get(nc)
+            target_w = width_targets.get(nc)
             if not target_w:
                 continue
             cur_w = int(t.GetWidth())
@@ -3130,6 +3366,21 @@ class SixLayerPathFinder:
         self.power_widened_segs = widened
         return widened
 
+    def _plane_backed_opens(self) -> dict[str, int] | None:
+        """Fill zones and query KiCad's real connectivity for plane-backed nets.
+
+        Returns ``{net_name: open_count}`` when inner copper plane zones exist,
+        or ``None`` when no plane zones are present.
+        """
+        if not self.plane_layer_nets or self.board.GetAreaCount() <= 0:
+            return None
+        try:
+            pcbnew.ZONE_FILLER(self.board).Fill(self.board.Zones())
+            from fluxpcb.kernel.state import unconnected_nets
+            return unconnected_nets(self.board)
+        except Exception:
+            return None
+
     # ---- Plane-Layer Direct Pad Stitching (when solid plane exists for a rail)
     def run_plane_stitching(self, open_names: list[str]) -> None:
         """If an inner plane layer is dedicated to a rail (e.g. In1.Cu = GND),
@@ -3145,10 +3396,12 @@ class SixLayerPathFinder:
                 continue
             items = self.net_items_map.get(nc, [])
             isls = _compute_net_islands(items)
+            stub_w = max(self.net_widths_nm.get(nc, 0), 350_000)
             for isl in isls:
                 if any(len(items[i][1]) > 1 for i in isl):
                     continue
-                if self._rescue_single_island_via(nc, self.net_items_map[nc], isl):
+                if self._rescue_single_island_via(nc, self.net_items_map[nc], isl,
+                                                  stub_w_nm=stub_w):
                     self.plane_stitch_vias += 1
 
     def _trim_dangling_stubs(self) -> int:
@@ -3260,11 +3513,20 @@ class SixLayerPathFinder:
         self.run_bga_fanout(rem_open_for_fanout)
         self.run_plane_stitching(rem_open_for_fanout)
 
+        # If solid inner copper planes exist (e.g. In1=GND, In4=3V3), verify
+        # real post-stitch plane connectivity BEFORE building power_names so
+        # plane-closed rails don't steal Phase 2 PathFinder time or clutter
+        # signal layers with redundant traces.
+        plane_nets = set(self.plane_layer_nets.values())
+        plane_opens = self._plane_backed_opens() if plane_nets else None
+
         # Build exact islands and continuous access ports for every still-open net
         net_work = {}
         power_names = []
         for name in open_names:
             if name in diff_closed:
+                continue
+            if plane_opens is not None and name in plane_nets and plane_opens.get(name, 0) == 0:
                 continue
             nc = self.code_by_name.get(name)
             if not nc:
@@ -3278,24 +3540,39 @@ class SixLayerPathFinder:
                 continue
             ports_list = [self._island_ports(nc, items, isl) for isl in isls]
             valid_ports = [p for p in ports_list if p]
+            # Prioritize nets with an un-via'd single-layer fine-pitch SMD pad
+            # (BGA Ring-0 balls or 0.5mm LGA/QFN sensor pins with <=10 ports)
+            # so they claim their narrow F.Cu exit corridor first.
+            fcu_bga_pin = any(
+                all(len(items[i][1]) == 1 for i in isl)
+                and (any(items[i][3] and items[i][4].get("is_bga") for i in isl)
+                     or (0 < len(ports_list[k_i]) <= 10))
+                for k_i, isl in enumerate(isls)
+            )
             net_work[name] = {
                 "nc": nc,
                 "n_islands": len(isls),
                 "ports": valid_ports,
+                "fcu_bga_pin": fcu_bga_pin,
             }
 
         # Phase 2: Fast Active-Cell 6-Layer PathFinder Negotiation (SIGNALS ONLY!)
+        rng = random.Random(self.rng_seed)
         sig_nets = sorted(net_work.keys(),
-                          key=lambda nm: (net_work[nm]["n_islands"], nm))
+                          key=lambda nm: (0 if net_work[nm]["fcu_bga_pin"] else 1,
+                                          net_work[nm]["n_islands"], nm),
+                          reverse=(self.net_order == "desc"))
+        if self.net_order == "shuffle":
+            rng.shuffle(sig_nets)
         routable_sigs = [nm for nm in sig_nets if len(net_work[nm]["ports"]) >= 2]
         routes = {}
-        rng = random.Random(42)
         best_conflicts = 10 ** 9
         converged = False
         pf_iters_run = 0
 
         zero_c_streak = 0
-        pf_deadline = self.t0 + self.time_budget * (0.45 if power_names else 0.65)
+        pf_frac = 0.58 if len(power_names) <= 1 else 0.45
+        pf_deadline = self.t0 + self.time_budget * pf_frac
         for it in range(self.max_iters):
             if not routable_sigs or time.time() > pf_deadline:
                 break
@@ -3364,6 +3641,7 @@ class SixLayerPathFinder:
         commit_order = sorted(
             sig_nets,
             key=lambda nm: (0 if routes.get(nm, {}).get("complete") else 1,
+                            0 if net_work[nm]["fcu_bga_pin"] else 1,
                             net_work[nm]["n_islands"], nm))
         failed_exact = []
         for nm in commit_order:
@@ -3410,12 +3688,24 @@ class SixLayerPathFinder:
                 break
             still_open = next_open
 
-        # Phase 5: Incremental Power Tree Routing (5V, 3V3, GND — smallest first!)
+        # Phase 5: Incremental Power Tree Routing (e.g. 5V, plus any plane-backed
+        # rail that still has an isolated island after signal routing)
+        plane_opens = self._plane_backed_opens() if plane_nets else None
+        if plane_opens is not None:
+            known_pwr = {nm for _, nm, _ in power_names}
+            for nm in sorted(plane_nets):
+                if plane_opens.get(nm, 0) > 0 and nm not in known_pwr:
+                    nc = self.code_by_name.get(nm)
+                    if nc:
+                        power_names.append((plane_opens[nm] + 1, nm, nc))
         power_names.sort(key=lambda t: (t[0], t[1]))
+        p5_deadline = max(self.t0 + self.time_budget, time.time() + 18.0)
         for _, nm, nc in power_names:
-            if time.time() - self.t0 > self.time_budget:
+            if time.time() > p5_deadline:
                 break
-            self._route_power_net_incremental(nm, nc)
+            if plane_opens is not None and nm in plane_nets and plane_opens.get(nm, 0) == 0:
+                continue
+            self._route_power_net_incremental(nm, nc, deadline=p5_deadline)
 
         # Phase 6: Exact-rasterize final cleanup pass!
         # Phases 2-5 used conservative PathFinder halos in occ/via_occ; rasterizing
@@ -3432,6 +3722,8 @@ class SixLayerPathFinder:
                 continue
             nm = nobj.GetNetname()
             if target_nets and nm not in target_nets:
+                continue
+            if plane_opens is not None and nm in plane_nets and plane_opens.get(nm, 0) == 0:
                 continue
             isls = _compute_net_islands(items)
             if len(isls) >= 2:
@@ -3469,7 +3761,7 @@ class SixLayerPathFinder:
                     if len(_compute_net_islands(self.net_items_map[nc])) >= 2:
                         self._greedy_island_polish(nm, nc)
                 else:
-                    self._route_power_net_incremental(nm, nc)
+                    self._route_power_net_incremental(nm, nc, deadline=p6_deadline)
                 rec = self.committed_records.get(nm)
                 if rec:
                     for vx, vy in rec["via_pts"][prev_v:]:
@@ -3493,10 +3785,19 @@ class SixLayerPathFinder:
         # Safe dangling track stub trim (removes only degree-1 dead-end segments not on pads/vias)
         self._trim_dangling_stubs()
 
+        final_plane_opens = self._plane_backed_opens() if plane_nets else None
         open_after = 0
         missing_after = 0
         for nc, items in self.net_items_map.items():
             if sum(1 for it in items if it[3]) < 2:
+                continue
+            nobj = self.net_by_code.get(nc)
+            nm = nobj.GetNetname() if nobj else ""
+            if final_plane_opens is not None and nm in plane_nets:
+                po = int(final_plane_opens.get(nm, 0))
+                if po > 0:
+                    open_after += 1
+                    missing_after += po
                 continue
             isls = _compute_net_islands(items)
             if len(isls) >= 2:

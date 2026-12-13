@@ -126,6 +126,38 @@ def count_drc(txt: str, kind: str) -> int:
     return txt.count(key)
 
 
+def unconnected_count(board) -> int:
+    """Single kernel-owned connectivity derivation for an in-memory pcbnew.BOARD."""
+    board.BuildConnectivity()
+    try:
+        return int(board.GetConnectivity().GetUnconnectedCount(True))
+    except TypeError:
+        return int(board.GetConnectivity().GetUnconnectedCount())
+
+
+def unconnected_nets(board) -> dict[str, int]:
+    """Per-net ratsnest island deficits (islands - 1) on an in-memory pcbnew.BOARD,
+    honoring filled zones via KiCad's connectivity graph."""
+    from fluxpcb.kicadgen.conn_audit import net_island_pads
+
+    board.BuildConnectivity()
+    conn = board.GetConnectivity()
+    pads_by_net: dict[str, list] = {}
+    for fp in board.GetFootprints():
+        for pad in fp.Pads():
+            nn = pad.GetNetname()
+            if nn and pad.GetNetCode() > 0:
+                pads_by_net.setdefault(nn, []).append(pad)
+    opens: dict[str, int] = {}
+    for nn, pads in pads_by_net.items():
+        if len(pads) < 2:
+            continue
+        n_isl = len(net_island_pads(conn, pads))
+        if n_isl > 1:
+            opens[nn] = n_isl - 1
+    return opens
+
+
 def _kipy_by_kicad_cli(kicad_cli: str) -> str:
     py = Path(kicad_cli).parent / "python.exe"
     return str(py) if py.exists() else ""

@@ -673,8 +673,57 @@ def remove_items(board_path: str, uuids) -> int:
         if t.m_Uuid.AsString() in want:
             discard(b, t)
             gone += 1
+    if gone and b.GetAreaCount() > 0:
+        try:
+            pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+        except Exception:
+            pass
     save_preserving_project(b, board_path)
     return gone
+
+
+def trim_dangling_auto(board_path: str, rounds: int = 6) -> dict:
+    """Self-contained transactional trimmer for dangling tracks and vias.
+
+    Uses ``kicad-cli pcb drc --format json`` to identify exact ``track_dangling``
+    and ``via_dangling`` UUIDs, trims them leaf-by-leaf, re-fills copper zones,
+    and rolls back immediately if any error or unconnected item increases.
+    """
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    cli = shutil.which('kicad-cli')
+    if not cli:
+        return {'stage': 'trim', 'removed': 0, 'skipped': 'no kicad-cli'}
+
+    from fluxpcb.verifiers.txn import claims_from_drc
+
+    with tempfile.TemporaryDirectory(prefix='flux_trim_') as td:
+        drc_json = str(Path(td) / 'drc.json')
+
+        def _eval(bp: str):
+            p = subprocess.run(
+                [cli, 'pcb', 'drc', '--format', 'json', '--severity-all',
+                 '-o', drc_json, str(bp)],
+                capture_output=True, text=True, timeout=180,
+            )
+            if p.returncode < 0 or not Path(drc_json).exists():
+                raise RuntimeError(p.stderr or 'kicad-cli drc failed')
+            with open(drc_json, encoding='utf-8') as f:
+                return claims_from_drc(json.load(f))
+
+        try:
+            initial = _eval(board_path)
+        except Exception as e:
+            return {'stage': 'trim', 'removed': 0, 'error': str(e)[:160]}
+        with open(drc_json, encoding='utf-8') as f:
+            drc0 = json.load(f)
+        if not dangling_uuids(drc0):
+            return {'stage': 'trim', 'removed': 0, 'rounds': 0}
+        return trim_dangling(board_path, drc_json, _eval, initial=initial,
+                             rounds=rounds, proof_mode='off')
 
 
 def trim_dangling(board_path: str, drc_json: str, evaluate, initial=None,

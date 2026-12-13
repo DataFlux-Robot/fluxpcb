@@ -29,7 +29,7 @@ class TestFluxRouter:
         src = (REPO / "fluxpcb" / "kicadgen" / "fluxrouter.py").read_text(
             encoding="utf-8")
         # negotiated cost: (1 + h) * (1 + pfac * foreign)
-        assert "cost_l[i2] * (PFM" in src and "PFAC" in src
+        assert ("(1.0 + cost_l[i2]) * (PFM" in src or "cost_l[i2] * (PFM" in src) and "PFAC" in src
         # history feedback on contested cells
         assert "H_INC" in src
         # violation feedback: route AROUND physical fails (K16: from

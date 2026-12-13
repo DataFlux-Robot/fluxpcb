@@ -159,23 +159,28 @@ def px4_roles(spec: dict) -> list[dict]:
 
 
 def fc_roles(spec: dict) -> list[dict]:
-    """Pixhawk-class full FC BOM (h743-fc): dual-trait IMUs (BMI088 +
-    ICM-45686), dual CAN, microSD, 8 UARTs + 3-row PWM header."""
-    return [
+    """Pixhawk-class full FC BOM (h743-fc Rev B): dual datasheet-verified IMUs
+    (BMI088 + ICM-42688-P), dual CAN, dual 3.3V LDO (digital 3V3 + clean
+    sensor 3V3_SENS), USB/BEC 5V Schottky ORing diodes, microSD, 8 UARTs,
+    3-row PWM header + full bring-up passives from fcfull.SUPPORT_PASSIVES (SSOT)."""
+    from collections import defaultdict
+    from fluxpcb.kicadgen.fcfull import SUPPORT_PASSIVES
+
+    roles: list[dict] = [
         {"role": "mcu_h743", "refs": ["U1"]},
         {"role": "imu_bmi088", "refs": ["U2"]},
-        {"role": "imu_icm45686", "refs": ["U3"]},
+        {"role": "imu", "refs": ["U3"]},
         {"role": "baro", "refs": ["U4", "U5"]},
         {"role": "mag", "refs": ["U6"]},
-        {"role": "ldo", "refs": ["U7"]},
+        {"role": "ldo", "refs": ["U7", "U10"]},
         {"role": "can_xcvr", "refs": ["U8", "U9"]},
         {"role": "cap", "value": "2.2uF", "refs": ["CV1", "CV2"]},
         {"role": "ferrite", "refs": ["FB1"]},
         {"role": "xtal_24m", "refs": ["Y1"]},
         {"role": "xtal_32k", "refs": ["Y2"]},
         {"role": "hdr_1x06", "refs": ["J1", "J2", "J3"]},
-        {"role": "hdr_1x04", "refs": ["J4", "J5", "J6", "J7", "J8",
-                                      "J12", "J13", "J14"]},
+        {"role": "hdr_1x04_127", "refs": ["J4", "J5", "J6", "J7", "J8",
+                                          "J12", "J13", "J14"]},
         {"role": "hdr_2x05", "refs": ["J9"]},
         {"role": "usb_c", "refs": ["J10"]},
         {"role": "hdr_3x08", "refs": ["J11"]},
@@ -183,5 +188,12 @@ def fc_roles(spec: dict) -> list[dict]:
         {"role": "hdr_1x03", "refs": ["J16"]},
         {"role": "microsd", "refs": ["J17"]},
         {"role": "led", "value": "BLUE", "refs": ["D1"]},
+        {"role": "schottky", "value": "B5819W", "refs": ["D2", "D3"]},
         {"role": "res", "value": "1k", "refs": ["R1"]},
     ]
+    grouped: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for ref, spec_row in SUPPORT_PASSIVES.items():
+        grouped[(spec_row["role"], spec_row["value"])].append(ref)
+    for (role, val), refs in grouped.items():
+        roles.append({"role": role, "value": val, "refs": refs})
+    return roles

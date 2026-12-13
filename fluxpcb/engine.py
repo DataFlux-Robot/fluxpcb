@@ -29,12 +29,15 @@ def emit_event(project_dir: Path, ev: str, **fields) -> None:
 
 
 def run_pipeline(project_dir: Path, pipeline_path: Path | None = None,
-                 only_stages: list[str] | None = None) -> RunReport:
+                 only_stages: list[str] | None = None,
+                 production: bool = False) -> RunReport:
     """Execute the six-stage pipeline over a project directory.
 
     For each stage: run stage (with feedback from previous iteration),
     evaluate gates, on failure retry with structured feedback (bounded),
     record artifacts + gates in the run report.
+    When ``production=True``, strict tape-out rules are enforced (no manual/
+    unverified LCSC codes, no dangling tracks/vias).
     """
     if pipeline_path is None:
         pipeline_path = Path(__file__).resolve().parent.parent / "flux.yaml"
@@ -71,7 +74,9 @@ def run_pipeline(project_dir: Path, pipeline_path: Path | None = None,
             run.notes.extend(ctx.notes)
             run.iterations = iteration
             # evaluate gates
-            run.gates = [gate_mod.run_gate(g, project_dir, cfg.get("outputs", []), cfg)
+            gate_cfg = dict(cfg)
+            gate_cfg["production"] = bool(production)
+            run.gates = [gate_mod.run_gate(g, project_dir, cfg.get("outputs", []), gate_cfg)
                          for g in cfg.get("gates", [])]
             for g in run.gates:
                 if g.status == GateStatus.BLOCKED and g.name in optional_gates:
@@ -195,7 +200,8 @@ def _export_fab(project_dir: Path, run=None) -> dict:
              str(pcb)],
             ["pcb", "export", "drill", "-o", str(fab), str(pcb)],
             ["pcb", "export", "pos", "-o", str(fab / "positions.csv"),
-             "--format", "csv", str(pcb)],
+             "--format", "csv", "--units", "mm", "--side", "both",
+             "--exclude-dnp", str(pcb)],
         ):
             r = subprocess.run([cli, *args], capture_output=True,
                                timeout=900)
@@ -264,7 +270,8 @@ def _export_fab(project_dir: Path, run=None) -> dict:
     return result
 
 
-def verify_only(project_dir: Path, pipeline_path: Path | None = None) -> RunReport:
+def verify_only(project_dir: Path, pipeline_path: Path | None = None,
+                production: bool = False) -> RunReport:
     """Re-evaluate all gates against on-disk artifacts WITHOUT regenerating anything.
 
     Use after manual fixes (e.g. hand routing): produces a truthful latest.json
@@ -286,7 +293,9 @@ def verify_only(project_dir: Path, pipeline_path: Path | None = None) -> RunRepo
         t0 = time.time()
         run = StageRun(stage=name, title=cfg.get("title", name))
         run.notes.append("verify-only: 门禁对磁盘产物复检, 未重新生成")
-        run.gates = [gate_mod.run_gate(g, project_dir, cfg.get("outputs", []), cfg)
+        gate_cfg = dict(cfg)
+        gate_cfg["production"] = bool(production)
+        run.gates = [gate_mod.run_gate(g, project_dir, cfg.get("outputs", []), gate_cfg)
                      for g in cfg.get("gates", [])]
         for g in run.gates:
             if g.status == GateStatus.BLOCKED and g.name in optional_gates:

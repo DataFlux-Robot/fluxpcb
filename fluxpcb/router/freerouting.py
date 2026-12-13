@@ -40,30 +40,25 @@ from typing import Any, Optional
 # Default tool locations (searched in order)
 # ──────────────────────────────────────────────────────────────────────
 
+from .. import env as _env
+
 JAVA_CANDIDATES = [
     os.environ.get('FLUXPCB_JAVA', ''),
-    r'E:/DATA/vscode/ZCODE/flux-neurotransmitter/tools_bin/jdk25/bin/java.exe',
+    str(_env.java_executable() or ''),
     'java',
 ]
 
 JAR_CANDIDATES = [
     os.environ.get('FLUXPCB_FREEROUTING_JAR', ''),
-    # 2.5.0 first: it converges much better than 2.4.1 on fine-pitch
-    # (rp2040: 21 unrouted/0 violations vs 39 unrouted/19 violations)
-    r'E:/DATA/vscode/ZCODE/flux-neurotransmitter/tools_bin/freerouting-2.5.0.jar',
-    r'E:/DATA/vscode/ZCODE/flux-neurotransmitter/tools_bin/freerouting.jar',
-    # autorouter-bench default (ZCODE/autorouter-bench/tools/)
+    str(_env.freerouting_jar() or ''),
     os.path.join(os.path.dirname(__file__), '..', '..', '..',
                  'autorouter-bench', 'tools', 'freerouting-2.5.0.jar'),
 ]
 
 KICAD_HELPER_CANDIDATES = [
     os.environ.get('FLUXPCB_KICAD_HELPER', ''),
-    # autorouter-bench's kicad_board.py helper
-    # (ZCODE/autorouter-bench/scripts/kicad_board.py)
     os.path.join(os.path.dirname(__file__), '..', '..', '..',
                  'autorouter-bench', 'scripts', 'kicad_board.py'),
-    r'E:/DATA/vscode/ZCODE/autorouter-bench/scripts/kicad_board.py',
 ]
 
 

@@ -51,14 +51,66 @@ print z
 """
 
 
+def _load_real_decaps(project_dir: Path, rail_name: str) -> tuple[list[dict], str]:
+    """Load real decoupling capacitors for ``rail_name`` from the canonical PCB
+    (or ``sim/pdn_input.yaml`` if no PCB exists). Never invents fake capacitors."""
+    import yaml
+    from fluxpcb import board_files
+    from fluxpcb.gates import circuit_audit
+
+    has_pcb = bool([p for p in board_files.gate_boards(project_dir) if ".ckpt" not in p.parts])
+    if has_pcb:
+        real = circuit_audit.extract_real_rail_decaps(project_dir)
+        real_u = {k.upper(): v for k, v in real.items()}
+        caps = real.get(rail_name) or real_u.get(rail_name.upper(), [])
+        norm = [
+            {
+                "c_f": float(c["c_f"]),
+                "esr": float(c.get("esr", 0.05)),
+                "esl_nh": float(c.get("esl_nh", 0.8)),
+                "ref": c.get("ref", ""),
+            }
+            for c in caps
+        ]
+        return norm, "pcb_netlist"
+
+    pdn_f = project_dir / "sim" / "pdn_input.yaml"
+    if pdn_f.exists():
+        try:
+            cfg = yaml.safe_load(pdn_f.read_text(encoding="utf-8")) or {}
+            for r in cfg.get("rails", []):
+                if str(r.get("name", "")).upper() == rail_name.upper():
+                    caps = [
+                        {
+                            "c_f": float(c["c_f"]),
+                            "esr": float(c.get("esr", 0.05)),
+                            "esl_nh": float(c.get("esl_nh", 0.8)),
+                        }
+                        for c in (r.get("decaps") or [])
+                    ]
+                    return caps, str(r.get("decap_source", "pdn_input"))
+        except Exception:
+            pass
+    return [], "none"
+
+
 def run(project_dir: Path, spec: dict) -> dict:
-    # decap plan from spec power (mirrors pdn_input defaults)
-    caps = ([{"c_f": 100, "esr": 0.05, "esl_nh": 1.0}] * 4 +
-            [{"c_f": 10, "esr": 0.08, "esl_nh": 0.8}] * 4 +
-            [{"c_f": 1, "esr": 0.1, "esl_nh": 0.6}] * 4)
     power = spec.get("power") or {}
-    v = 3.3
-    imax = max(0.5, float(power.get("total_w", 1.5)) / v)
+    # Pick primary logic rail (3V3 if present, else first rail)
+    rail_name, v, rail_i = "3V3", 3.3, None
+    for r in (power.get("rails") or []):
+        if isinstance(r, dict):
+            n = str(r.get("name", ""))
+            if n.upper() in ("3V3", "3.3V", "VDD"):
+                rail_name, v = n, float(r.get("v", 3.3))
+                rail_i = r.get("current_a")
+                break
+        elif isinstance(r, str) and r.upper() in ("3V3", "3.3V", "VDD"):
+            rail_name = r
+            break
+
+    caps, decap_source = _load_real_decaps(project_dir, rail_name)
+    imax = max(0.5, float(rail_i) if rail_i is not None else float(power.get("total_w", 1.5)) / v)
     z_target = v * 0.03 / imax            # 3% ripple budget
 
     # plane pair lumped: Lp = mu0*h*(L/W)/... plate inductance per square
@@ -116,14 +168,18 @@ def run(project_dir: Path, spec: dict) -> dict:
     margin = (z_target - zmax_band) / z_target * 100
     out = {
         "status": "ok",
+        "rail": rail_name,
+        "decap_source": decap_source,
         "z_target_ohm": round(z_target, 4),
         "z_max_ohm": round(zmax_band, 4),
         "z_max_at_mhz": round(zmax_band_f / 1e6, 2),
         "worst_margin_pct": round(margin, 1),
         "n_decaps": len(caps), "probe_mhz": [1, 200],
-        "pass": margin >= 0,
+        "pass": bool(caps) and (margin >= 0),
         "curve": [[round(f / 1e6, 2), round(z, 4)] for f, z in curve[::6]],
     }
+    if not caps:
+        out["note"] = f"电源轨 {rail_name} 实测 0 颗去耦电容"
     (project_dir / "sim").mkdir(exist_ok=True)
     (project_dir / "sim" / "pdn_ac.json").write_text(
         json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")

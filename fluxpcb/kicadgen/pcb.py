@@ -14,24 +14,11 @@ from pathlib import Path
 
 def find_kicad_footprints() -> Path:
     """Resolve official KiCad .pretty footprint root across OS/versions."""
-    env = os.environ.get("FLUXPCB_KICAD_FOOTPRINTS") or os.environ.get("KICAD_FOOTPRINT_DIR")
-    if env and Path(env).exists():
-        return Path(env)
-    candidates = [
-        Path(r"C:\Users\zhang\AppData\Local\Programs\KiCad\10.0\share\kicad\footprints"),
-        Path(r"C:\Program Files\KiCad\10.0\share\kicad\footprints"),
-        Path(r"C:\Program Files\KiCad\9.0\share\kicad\footprints"),
-        Path("/usr/share/kicad/footprints"),
-        Path("/usr/local/share/kicad/footprints"),
-        Path("/Applications/KiCad/KiCad.app/Contents/SharedSupport/footprints"),
-    ]
-    home = Path.home()
-    for ver in ("10.0", "9.0", "8.0"):
-        candidates.append(home / "AppData/Local/Programs/KiCad" / ver / "share/kicad/footprints")
-    for c in candidates:
-        if c.exists():
-            return c
-    return candidates[0]
+    from fluxpcb import env as _env
+    found = _env.kicad_footprints_dir()
+    if found and found.exists():
+        return found
+    return Path("/usr/share/kicad/footprints")
 
 
 KICAD_FP_DIR = find_kicad_footprints()
@@ -217,6 +204,17 @@ class Fp:
                         if rot in (90, 270):
                             w, h = h, w
                         node[1][:] = [("a", "size"), ("a", _f(w)), ("a", _f(h))]
+                    elif head == "drill" and rot in (90, 270):
+                        # Oval slot drills (drill oval dx dy) must rotate with pad size!
+                        vals = node[1][1:]
+                        if len(vals) >= 3 and vals[0][1] == "oval":
+                            try:
+                                dx, dy = float(vals[1][1]), float(vals[2][1])
+                                node[1][1:4] = [
+                                    ("a", "oval"), ("a", _f(dy)), ("a", _f(dx))
+                                ]
+                            except ValueError:
+                                pass
             for gtype in ("fp_line", "fp_rect", "fp_circle", "fp_arc", "fp_poly"):
                 for gnode in _find_all(tree, gtype):
                     _rotate_graphic_points(gnode, rot)
@@ -247,19 +245,18 @@ LAYERS_4 = ['(0 "F.Cu" signal "top_copper")', '(31 "B.Cu" signal "bottom_copper"
             '(44 "Edge.Cuts" user)', '(45 "Margin" user)',
             '(48 "B.Fab" user)', '(49 "F.Fab" user)']
 
-# 6-layer: signal / GND / PWR / PWR / GND / signal (JLC 6L-friendly).
-# In2/In3 carry layer type "power" — Specctra DSN export forwards the
-# type, and Freerouting then keeps SIGNAL nets off the power planes
-# (with type signal it routed 165 signal tracks onto them; shorts with
-# the pours after injection on fc).
+# 6-layer BGA stackup: Sig / GND / Sig / Sig / PWR / Sig (4 signal + 2 planes).
+# Every signal layer sits adjacent to a solid reference plane (F.Cu->In1 GND,
+# In2->In1 GND, In3->In4 3V3, B.Cu->In4 3V3), giving 0.21mm prepreg controlled
+# impedance and 4 unobstructed signal layers for 0.8mm BGA escape.
 LAYERS_6 = ['(0 "F.Cu" signal "top_copper")',
-            '(1 "In1.Cu" signal "inner_signal_1")',
-            '(2 "In2.Cu" power "power_copper_1")',
-            '(3 "In3.Cu" power "power_copper_2")',
-            '(4 "In4.Cu" signal "inner_signal_4")',
+            '(1 "In1.Cu" power "ground_copper")',
+            '(2 "In2.Cu" signal "inner_signal_2")',
+            '(3 "In3.Cu" signal "inner_signal_3")',
+            '(4 "In4.Cu" power "power_copper")',
             '(31 "B.Cu" signal "bottom_copper")',
             '(36 "B.Paste" user)', '(37 "F.Paste" user)',
-            '(38 "B.SilkS" user "B.Silkscreen")', '(39 "F.SilkS" user "B.Silkscreen")',
+            '(38 "B.SilkS" user "B.Silkscreen")', '(39 "F.SilkS" user "F.Silkscreen")',
             '(40 "B.Mask" user)', '(41 "F.Mask" user)',
             '(44 "Edge.Cuts" user)', '(45 "Margin" user)',
             '(48 "B.Fab" user)', '(49 "F.Fab" user)']
@@ -335,43 +332,51 @@ class Board:
         inset = 0.35
         x0, y0 = _f(inset), _f(inset)
         x1, y1 = _f(self.w - inset), _f(self.h - inset)
+        fine = getattr(self, "n_layers", 4) >= 6
+        clr = "0.15" if fine else "0.25"
+        min_th = "0.15" if fine else "0.2"
+        t_gap = "0.2" if fine else "0.5"
+        t_br = "0.2" if fine else "0.5"
         return (f'\t(zone (net {n}) (net_name "{net_name}") '
                 f'(layer "{layer}") (uuid "{uid()}") (hatch edge 0.508) '
-                f'(connect_pads (clearance 0.25)) (min_thickness 0.2) '
+                f'(connect_pads (clearance {clr})) (min_thickness {min_th}) '
                 f'(filled_areas_thickness no) '
-                f'(fill (thermal_gap 0.5) (thermal_bridge_width 0.5)) '
+                f'(fill (thermal_gap {t_gap}) (thermal_bridge_width {t_br})) '
                 f'(polygon (pts (xy {x0} {y0}) (xy {x1} {y0}) (xy {x1} {y1}) '
                 f'(xy {x0} {y1}))))')
 
     def ground_zones(self, net_name: str = "GND") -> list[str]:
-        """Full-board GND pours on F.Cu/B.Cu, plus the inner ground layers
-        (In1/In4) on 6-layer boards — a declared ground_copper layer must
-        actually carry copper."""
-        layers = ["F.Cu", "B.Cu"]
+        """Full-board GND pour.
+
+        On 6+ layer boards (Sig/GND/Sig/Sig/PWR/Sig), the solid GND reference
+        plane lives on In1.Cu so F.Cu/In2/In3/B.Cu remain 4 clean signal layers.
+        On 2/4-layer boards, GND pours cover F.Cu/B.Cu.
+        """
         if getattr(self, "n_layers", 4) >= 6:
-            layers += ["In1.Cu", "In4.Cu"]
+            layers = ["In1.Cu"]
+        else:
+            layers = ["F.Cu", "B.Cu"]
         return [self._zone(net_name, ly) for ly in layers]
 
     def power_planes(self) -> list[str]:
-        """Inner power planes on 6-layer boards: In2 = 3V3, In3 = 5V
-        (buried-capacitance pair; stitching vias connect them to the
-        outer-layer power nets — see stitch_vias)."""
+        """Inner power plane on 6-layer boards: In4.Cu = 3V3 (or 5V fallback)."""
         if getattr(self, "n_layers", 4) < 6:
             return []
-        zones = []
         if "3V3" in self.nets:
-            zones.append(self._zone("3V3", "In2.Cu"))
+            return [self._zone("3V3", "In4.Cu")]
         if "5V" in self.nets:
-            zones.append(self._zone("5V", "In3.Cu"))
-        return zones
+            return [self._zone("5V", "In4.Cu")]
+        return []
 
     def stitch_vias(self, points: list[tuple[float, float, str]]) -> list[str]:
         """Plane-stitching vias (net, F..B through) at explicit anchors."""
+        fine = getattr(self, "n_layers", 4) >= 6
+        vsize, vdrill = ("0.45", "0.25") if fine else ("0.6", "0.3")
         out = []
         for x, y, net in points:
             n = self.nets.get(net, 0)
             out.append(
-                f'\t(via (at {_f(x)} {_f(y)}) (size 0.6) (drill 0.3) '
+                f'\t(via (at {_f(x)} {_f(y)}) (size {vsize}) (drill {vdrill}) '
                 f'(layers "F.Cu" "B.Cu") (net {n}) '
                 f'(uuid "{uid()}"))')
         return out
@@ -425,14 +430,137 @@ class Board:
         return text
 
 
-def write(board: Board, path) -> None:
+def default_kicad_pro(board: Board, stem: str,
+                      rules: dict[str, float] | None = None) -> dict:
+    """Build a valid KiCad companion .kicad_pro dict matched to board layer count.
+
+    6+ layer boards default to JLC standard 6L BGA rules (0.127mm clearance/track,
+    0.40/0.20mm via, 0.10mm annular, 0.30mm edge). Electrical/fab severities stay
+    strictly 'error' (never unconnected_items='ignore').
+    """
+    n_layers = int(getattr(board, "n_layers", 4))
+    if n_layers >= 6:
+        base = {
+            "min_clearance": 0.127,
+            "min_track_width": 0.127,
+            "min_via_diameter": 0.4,
+            "min_through_hole_diameter": 0.2,
+            "min_via_annular_width": 0.1,
+            "min_copper_edge_clearance": 0.3,
+            "min_hole_clearance": 0.2,
+            "min_hole_to_hole": 0.25,
+        }
+    else:
+        base = {
+            "min_clearance": 0.15,
+            "min_track_width": 0.15,
+            "min_via_diameter": 0.5,
+            "min_through_hole_diameter": 0.3,
+            "min_via_annular_width": 0.1,
+            "min_copper_edge_clearance": 0.3,
+            "min_hole_clearance": 0.2,
+            "min_hole_to_hole": 0.25,
+        }
+    if rules:
+        base.update(rules)
+    return {
+        "board": {
+            "design_settings": {
+                "meta": {"version": 2},
+                "rule_severities": {
+                    "annular_width": "error",
+                    "clearance": "error",
+                    "connection_width": "warning",
+                    "copper_edge_clearance": "error",
+                    "copper_sliver": "warning",
+                    "courtyards_overlap": "warning",
+                    "creepage": "error",
+                    "drill_out_of_range": "error",
+                    "hole_clearance": "error",
+                    "hole_to_hole": "warning",
+                    "holes_co_located": "warning",
+                    "invalid_outline": "error",
+                    "isolated_copper": "warning",
+                    "item_on_disabled_layer": "error",
+                    "items_not_allowed": "error",
+                    "lib_footprint_issues": "ignore",
+                    "lib_footprint_mismatch": "ignore",
+                    "microvia_drill_out_of_range": "error",
+                    "npth_inside_courtyard": "error",
+                    "pth_inside_courtyard": "ignore",
+                    "shorting_items": "error",
+                    "silk_edge_clearance": "warning",
+                    "silk_over_copper": "warning",
+                    "silk_overlap": "warning",
+                    "solder_mask_bridge": "warning",
+                    "starved_thermal": "warning",
+                    "through_hole_pad_without_hole": "error",
+                    "track_dangling": "warning",
+                    "track_width": "error",
+                    "tracks_crossing": "error",
+                    "unconnected_items": "error",
+                    "via_dangling": "warning",
+                    "via_diameter": "error",
+                    "zones_intersect": "error",
+                },
+                "rules": {
+                    "max_error": 0.005,
+                    "min_clearance": base["min_clearance"],
+                    "min_connection": 0.0,
+                    "min_copper_edge_clearance": base["min_copper_edge_clearance"],
+                    "min_groove_width": 0.0,
+                    "min_hole_clearance": base["min_hole_clearance"],
+                    "min_hole_to_hole": base["min_hole_to_hole"],
+                    "min_microvia_diameter": 0.2,
+                    "min_microvia_drill": 0.1,
+                    "min_resolved_spokes": 2,
+                    "min_silk_clearance": 0.0,
+                    "min_text_height": 0.8,
+                    "min_text_thickness": 0.08,
+                    "min_through_hole_diameter": base["min_through_hole_diameter"],
+                    "min_track_width": base["min_track_width"],
+                    "min_via_annular_width": base["min_via_annular_width"],
+                    "min_via_diameter": base["min_via_diameter"],
+                    "solder_mask_to_copper_clearance": 0.0,
+                    "use_height_for_length_calcs": True,
+                },
+            }
+        },
+        "meta": {"filename": f"{stem}.kicad_pro", "version": 3},
+        "net_settings": {
+            "classes": [
+                {
+                    "bus_width": 12,
+                    "clearance": base["min_clearance"],
+                    "diff_pair_gap": 0.2,
+                    "diff_pair_via_gap": 0.25,
+                    "diff_pair_width": 0.2,
+                    "line_style": 0,
+                    "microvia_diameter": 0.3,
+                    "microvia_drill": 0.1,
+                    "name": "Default",
+                    "pcb_color": "rgba(0, 0, 0, 0.000)",
+                    "priority": 2147483647,
+                    "schematic_color": "rgba(0, 0, 0, 0.000)",
+                    "track_width": base["min_track_width"],
+                    "via_diameter": base["min_via_diameter"],
+                    "via_drill": base["min_through_hole_diameter"],
+                    "wire_width": 6,
+                }
+            ],
+            "meta": {"version": 4},
+            "net_colors": None,
+            "netclass_assignments": None,
+            "netclass_patterns": [],
+        },
+    }
+
+
+def write(board: Board, path, rules: dict[str, float] | None = None) -> None:
+    import json as _json
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(board.to_text(), encoding="utf-8", newline="\n")
-    # custom fab-minimum rules belong in the companion .kicad_drc file
-    p.with_suffix(".kicad_drc").write_text(
-        '(rule "flux-fab-min"\n'
-        '  (constraint clearance (min 0.15))\n'
-        '  (constraint track_width (min 0.127))\n'
-        '  (layer "outer")\n'
-        ')\n', encoding="utf-8", newline="\n")
+    pro = default_kicad_pro(board, p.stem, rules=rules)
+    p.with_suffix(".kicad_pro").write_text(
+        _json.dumps(pro, indent=2) + "\n", encoding="utf-8", newline="\n")

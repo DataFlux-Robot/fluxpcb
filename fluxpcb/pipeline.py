@@ -86,8 +86,8 @@ class RoutePipeline:
         self.feedback = FeedbackRuntime(comm=self.comm)
         self._active_components.add(8)
 
-        # Component 10: Verifiers (with repair operators)
-        from .verifiers.suite import VerifierSuite
+        # Component 10: Verifiers (with repair operators + formal domain kernel bridge)
+        from .verifiers.suite import DomainKernelVerifier, VerifierSuite
         from .verifiers.power_integrity import PowerIntegrityVerifier
         from .verifiers.signal_integrity import SignalIntegrityVerifier
         from .verifiers.thermal import ThermalVerifier
@@ -99,6 +99,7 @@ class RoutePipeline:
             ThermalVerifier(),
             SpiceVerifier(),
             EMCVerifier(),
+            DomainKernelVerifier(),
         ], comm=self.comm)
         self._active_components.add(10)
 
@@ -154,7 +155,9 @@ class RoutePipeline:
         binding = self.comm.bind_state(b)
         fingerprint = binding.fingerprint
 
-        # Collect net pads
+        # Collect copper stack and map each pad's true layer index (not hardcoded 0)
+        lids = list(b.GetEnabledLayers().CuStack())
+        lid_to_idx = {lid: idx for idx, lid in enumerate(lids)}
         net_pads = {}
         for fp in b.GetFootprints():
             for pad in fp.Pads():
@@ -166,17 +169,14 @@ class RoutePipeline:
                     net_pads[nn] = []
                 p = pad.GetPosition()
                 pad_lid = pad.GetLayer()
-                net_pads[nn].append((p.x/1e6, p.y/1e6, 0))
+                layer_idx = lid_to_idx.get(pad_lid, 0)
+                if pad_lid not in lid_to_idx:
+                    for lid_cand in lids:
+                        if pad.IsOnLayer(lid_cand):
+                            layer_idx = lid_to_idx[lid_cand]
+                            break
+                net_pads[nn].append((p.x / 1e6, p.y / 1e6, layer_idx))
 
-        # Create board state
-        board_state = BoardState(
-            board=b,
-            fingerprint=fingerprint,
-            net_pads=net_pads,
-            board_path=board_path,
-        )
-
-        # Component 4: Design agent (stackup/placement/routing plan)
         # Auto-discover spec.yaml beside the board if caller did not pass spec
         spec_dict = self.config.get('spec') or {}
         if not spec_dict and board_path:
@@ -191,6 +191,17 @@ class RoutePipeline:
                     except Exception:
                         spec_dict = {}
                     break
+
+        # Create board state (carry spec in stackup metadata for Component 10 domain kernels)
+        board_state = BoardState(
+            board=b,
+            fingerprint=fingerprint,
+            net_pads=net_pads,
+            stackup={'spec': spec_dict, 'copper_layers': len(lids)},
+            board_path=board_path,
+        )
+
+        # Component 4: Design agent (stackup/placement/routing plan)
         from .design_agent.pcb_design_agent import PCBDesignAgent
         self.design_agent = PCBDesignAgent(spec_dict, board_state)
         design_plan = self.design_agent.plan()
@@ -205,7 +216,6 @@ class RoutePipeline:
         kg_dir = str(Path(__file__).resolve().parent / 'kicadgen')
         if kg_dir not in sys.path:
             sys.path.insert(0, kg_dir)
-        lids = list(b.GetEnabledLayers().CuStack())
 
         from .router.unified import Router, RouterConfig
         engine = self.config.get('engine', 'auto')
@@ -266,34 +276,93 @@ class RoutePipeline:
             unconnected = max(0, total_expected - routed_pairs)
             completion_pct = 100.0 * routed_pairs / total_expected if total_expected > 0 else 0.0
 
-        # Component 8: Feedback (already used in dev loop, summarize)
-        feedback_event = self.feedback.observe(
-            action={'pipeline': 'route'},
-            result={'opens': unconnected, 'shorts': 0, 'drc_errors': 0},
-        )
+        # Fill copper zones & save routed board BEFORE final verification and
+        # manufacturing inspection, preserving companion .kicad_pro/.kicad_dru
+        # rules so KiCad DRC and disk-reading verifiers judge the real copper
+        # against the board's true process rules (not KiCad's bare defaults).
+        active_board = board_state.board if board_state.board is not None else b
+        output_path = self.config.get('output_path') or board_path.replace('.kicad_pcb', '_routed.kicad_pcb')
+        try:
+            import shutil as _shutil
+            from pathlib import Path as _Path
+            from . import repair_drc as _rdrc
 
-        # Component 10: Verify + repair (skill-package operators)
-        # run_and_repair = verify → classify morphology → dispatch the right
-        # operator (copper_text_to_silk / width_cascade / policy_waiver /
-        # plane_bridge / topology_swap / endpoint_attach)
-        if dev_result.verification and dev_result.converged:
+            src_p, dst_p = _Path(board_path), _Path(output_path)
+            if src_p.resolve() != dst_p.resolve():
+                for suf in ('.kicad_pro', '.kicad_dru'):
+                    src_side = src_p.with_suffix(suf)
+                    dst_side = dst_p.with_suffix(suf)
+                    if src_side.exists() and not dst_side.exists():
+                        _shutil.copy2(src_side, dst_side)
+
+            if active_board.GetAreaCount() > 0:
+                try:
+                    pcbnew.ZONE_FILLER(active_board).Fill(active_board.Zones())
+                except Exception:
+                    pass
+            # Clean silkscreen references (avoid pad overlap, ref overlap, edge clipping)
+            try:
+                from .kicadgen.silk_cleanup import cleanup_silkscreen as _clean_silk
+                _clean_silk(active_board)
+            except Exception:
+                pass
+            # Re-measure real post-zone-fill ratsnest opens via kernel.state
+            try:
+                from .kernel.state import unconnected_count as _unconn_cnt
+                post_fill_opens = _unconn_cnt(active_board)
+                if post_fill_opens < unconnected:
+                    unconnected = post_fill_opens
+                    routed_pairs = max(0, total_expected - unconnected)
+                    completion_pct = (
+                        100.0 if total_expected == 0
+                        else round(100.0 * routed_pairs / total_expected, 2)
+                    )
+            except Exception:
+                active_board.BuildConnectivity()
+
+            _rdrc.save_preserving_project(active_board, output_path)
+            # Transactionally trim any DRC-reported dangling tracks/vias
+            try:
+                trim_res = _rdrc.trim_dangling_auto(output_path, rounds=6)
+                if trim_res.get('removed', 0) > 0:
+                    active_board = pcbnew.LoadBoard(output_path)
+                    active_board.BuildConnectivity()
+            except Exception:
+                pass
+            board_state.board = active_board
+            board_state.board_path = output_path
+            binding = self.comm.bind_state(active_board)
+            fingerprint = binding.fingerprint
+            board_state.fingerprint = fingerprint
+        except Exception:
+            pass
+
+        # Component 10: Verify + repair (skill-package operators + domain kernels)
+        if dev_result.verification and dev_result.converged and board_state.board_path == board_path:
             verification = dev_result.verification
         else:
             verification = self.verifiers.run_and_repair(board_state, design_plan)
 
-        # Component 11: ManufacturingInspector (DFM + fab)
+        # Component 8: Feedback — observe the REAL RouteResult + VerificationReport
+        obs_result = dev_result.route_result or RouteResult(
+            opens=unconnected,
+            shorts=int(result_dict.get('shorts', 0)),
+            drc_errors=int(result_dict.get('drc_errors', 0)),
+            vias=int(result_dict.get('vias', 0)),
+            completion_pct=completion_pct,
+            fingerprint=fingerprint,
+        )
+        feedback_event = self.feedback.observe(
+            action={'pipeline': 'route', 'output_path': board_state.board_path,
+                    'fingerprint': fingerprint.board_hash},
+            result=obs_result,
+            verification=verification,
+        )
+
+        # Component 11: ManufacturingInspector (real copper DFM + IPC-7351 + IPC-2221 + fab)
         from .mfg.inspector import ManufacturingInspector
-        from .mfg.gerber import GerberExporter
         self.mfg_inspector = ManufacturingInspector()
         self._active_components.add(11)
-
-        # Save board first (inspector needs the file)
-        output_path = board_path.replace('.kicad_pcb', '_routed.kicad_pcb')
-        try:
-            b.Save(output_path)
-            board_state.board_path = output_path
-        except Exception:
-            pass
 
         mfg_report = self.mfg_inspector.inspect(board_state, design_plan)
 

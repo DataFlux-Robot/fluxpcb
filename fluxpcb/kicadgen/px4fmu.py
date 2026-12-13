@@ -112,7 +112,8 @@ def footprints() -> dict:
     """ref -> footprint file for analytic (pre-DRC) validation."""
     hdr127 = "Connector_PinHeader_1.27mm"
     hdr254 = "Connector_PinHeader_2.54mm"
-    kicad_fps = Path(r"C:/Users/zhang/AppData/Local/Programs/KiCad/10.0/share/kicad/footprints")
+    from fluxpcb import env as _env
+    kicad_fps = _env.kicad_footprints_dir() or (ROOT / "libs" / "kicad-footprints")
     if not kicad_fps.exists():
         kicad_fps = ROOT / "libs" / "kicad-footprints"
 
@@ -358,7 +359,7 @@ def board() -> Board:
                pad_nets={"A4": "5V", "A9": "5V", "B4": "5V", "B9": "5V",
                          "A1": "GND", "A12": "GND", "B1": "GND", "B12": "GND",
                          "A6": "USB_DP", "B6": "USB_DP",
-                         "A7": "USB_DM", "B7": "USB_DM", "S1": "GND"}))
+                         "A7": "USB_DM", "B7": "USB_DM", "SH": "GND"}))
     b.place(Fp(hdr127, "PinHeader_2x05_P1.27mm_Vertical", "J5", "SWD",
                *pl["J5"], pad_nets={"1": "3V3", "2": "SWDIO", "3": "GND",
                                     "4": "SWCLK", "5": "GND", "6": "GND",
@@ -479,7 +480,7 @@ def schematic() -> Schematic:
         P("A4", "VBUS"), P("A9", "VBUS"), P("B4", "VBUS"), P("B9", "VBUS"),
         P("A1", "GND"), P("A12", "GND"), P("B1", "GND"), P("B12", "GND"),
         P("A6", "D+"), P("A7", "D-"), P("B6", "D+"), P("B7", "D-"),
-        P("S1", "SH")], ref_prefix="J"))
+        P("SH", "SH")], ref_prefix="J"))
 
     # NC = balls with no net
     nc: set[str] = set()
@@ -546,7 +547,7 @@ def schematic() -> Schematic:
         "A4": "5V", "A9": "5V", "B4": "5V", "B9": "5V",
         "A1": "GND", "A12": "GND", "B1": "GND", "B12": "GND",
         "A6": "USB_DP", "B6": "USB_DP", "A7": "USB_DM", "B7": "USB_DM",
-        "S1": "GND"})
+        "SH": "GND"})
     place_nc("J5", "flux:HDR10", "SWD", 30, 180, {
         "1": "3V3", "2": "SWDIO", "3": "GND", "4": "SWCLK",
         "9": "NRST", "5": "GND", "6": "GND", "7": "GND", "8": "GND",

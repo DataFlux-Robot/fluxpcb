@@ -39,6 +39,7 @@ class GerberExporter:
             'gerbers': [],
             'drill': [],
             'pos': None,
+            'jlc_cpl': None,
             'step': None,
         }
 
@@ -48,8 +49,11 @@ class GerberExporter:
         # Export drill files
         result['drill'] = self._export_drill(board_path, out_dir)
 
-        # Export position file
+        # Export position file (strictly in millimeters + JLC SMT CPL)
         result['pos'] = self._export_pos(board_path, out_dir)
+        if result['pos']:
+            result['jlc_cpl'] = write_jlc_cpl(
+                result['pos'], os.path.join(out_dir, 'jlc_cpl.csv'))
 
         # Export STEP
         result['step'] = self._export_step(board_path, out_dir)
@@ -70,8 +74,12 @@ class GerberExporter:
 
             return [
                 os.path.join(gerber_dir, f)
-                for f in os.listdir(gerber_dir)
-                if f.endswith(('.gbr', '.gbl', '.gtl', '.gbs', '.gts'))
+                for f in sorted(os.listdir(gerber_dir))
+                if f.lower().endswith((
+                    '.gbr', '.gbl', '.gtl', '.gbs', '.gts',
+                    '.gbo', '.gto', '.gbp', '.gtp', '.gm1',
+                    '.g1', '.g2', '.g3', '.g4', '.g5', '.g6', '.gbrjob',
+                ))
             ]
         except Exception:
             return []
@@ -97,13 +105,16 @@ class GerberExporter:
             return []
 
     def _export_pos(self, board_path: str, out_dir: str) -> Optional[str]:
-        """Export position file."""
+        """Export position file strictly in millimeters (never default inches)."""
         try:
             pos_path = os.path.join(out_dir, 'positions.csv')
             subprocess.run([
                 self.kicad_cli, 'pcb', 'export', 'pos',
                 '--output', pos_path,
                 '--format', 'csv',
+                '--units', 'mm',
+                '--side', 'both',
+                '--exclude-dnp',
                 board_path,
             ], capture_output=True, timeout=60)
 
@@ -124,3 +135,69 @@ class GerberExporter:
             return step_path if os.path.exists(step_path) else None
         except Exception:
             return None
+
+
+def write_jlc_cpl(positions_csv: str, out_csv: str) -> Optional[str]:
+    """Convert KiCad mm positions.csv into JLC SMT CPL format
+    (``Designator,Mid X,Mid Y,Layer,Rotation`` with ``mm`` unit suffix)."""
+    import csv
+
+    if not positions_csv or not os.path.exists(positions_csv):
+        return None
+    rows_out = []
+    with open(positions_csv, encoding='utf-8-sig', newline='') as fh:
+        for r in csv.DictReader(fh):
+            ref = (r.get('Ref') or r.get('Designator') or '').strip()
+            if not ref:
+                continue
+            try:
+                x = float(r.get('PosX') or r.get('Mid X') or 0.0)
+                y = float(r.get('PosY') or r.get('Mid Y') or 0.0)
+                rot = float(r.get('Rot') or r.get('Rotation') or 0.0) % 360.0
+            except ValueError:
+                continue
+            side_raw = (r.get('Side') or r.get('Layer') or 'top').strip().lower()
+            layer = 'Bottom' if side_raw.startswith('b') else 'Top'
+            rows_out.append({
+                'Designator': ref,
+                'Mid X': f'{x:.4f}mm',
+                'Mid Y': f'{y:.4f}mm',
+                'Layer': layer,
+                'Rotation': f'{rot:.2f}',
+            })
+    with open(out_csv, 'w', encoding='utf-8', newline='') as fh:
+        w = csv.DictWriter(
+            fh, fieldnames=['Designator', 'Mid X', 'Mid Y', 'Layer', 'Rotation'])
+        w.writeheader()
+        w.writerows(rows_out)
+    return out_csv
+
+
+def check_pos_units_mm(positions_csv: str, board_w_mm: float,
+                       board_h_mm: float) -> dict[str, Any]:
+    """Verify CPL coordinates span realistic millimeter dimensions (catching
+    accidental 25.4x inch export scaling)."""
+    import csv
+
+    xs, ys = [], []
+    with open(positions_csv, encoding='utf-8-sig', newline='') as fh:
+        for r in csv.DictReader(fh):
+            try:
+                xs.append(float(str(r.get('PosX', '')).replace('mm', '')))
+                ys.append(float(str(r.get('PosY', '')).replace('mm', '')))
+            except ValueError:
+                continue
+    if len(xs) < 2:
+        return {'ok': True, 'rows': len(xs), 'span_x_mm': 0.0, 'span_y_mm': 0.0}
+    span_x = max(xs) - min(xs)
+    span_y = max(ys) - min(ys)
+    max_board = max(board_w_mm, board_h_mm)
+    # On any board >= 25mm, inch-exported spans collapse below board/10
+    likely_inches = (max_board >= 25.0) and (max(span_x, span_y) < max_board * 0.15)
+    return {
+        'ok': not likely_inches,
+        'rows': len(xs),
+        'span_x_mm': round(span_x, 3),
+        'span_y_mm': round(span_y, 3),
+        'likely_inches': likely_inches,
+    }

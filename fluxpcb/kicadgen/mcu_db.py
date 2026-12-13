@@ -278,9 +278,10 @@ def allocate_spatial(want: list[str], pins: dict,
     return out
 
 
-def power_balls(pins: dict) -> dict[str, str]:
-    """ball -> rail net from name prefixes. VDD*/VDDA/VBAT/VREF+->3V3
-    (VREF- nets to GND), VSS*->GND, VCAP->VCAP (caps to GND)."""
+def power_balls(pins: dict, vdda_net: str = "3V3",
+                include_pdr_on: bool = True) -> dict[str, str]:
+    """ball -> rail net from name prefixes. VDD*/VBAT->3V3, VDDA/VREF+->vdda_net
+    (VREF-/VSSA->GND), VSS*->GND, VCAP->VCAP, PDR_ON->3V3 (POR/PDR enabled)."""
     out = {}
     for pos, info in pins.items():
         n = info["name"].upper()
@@ -290,6 +291,11 @@ def power_balls(pins: dict) -> dict[str, str]:
             out[pos] = "VCAP"
         elif n == "VREF-" or n == "VSSA":
             out[pos] = "GND"
+        elif n in ("VDDA", "VREF+"):
+            out[pos] = vdda_net
+        elif n == "PDR_ON":
+            if include_pdr_on:
+                out[pos] = "3V3"
         elif n.startswith(("VDD", "VBAT", "VREF")):
             out[pos] = "3V3"
     return out
@@ -358,16 +364,20 @@ def build_ball_nets(variant: str, pins: dict,
                     pwm_map: dict[str, str] | None = None,
                     ball_xy: dict[str, tuple[float, float]] | None = None,
                     dest_xy: dict[str, tuple[float, float]] | None = None,
-                    ring_weight: float = 2.0) -> dict[str, str]:
+                    ring_weight: float = 2.0,
+                    vdda_net: str = "3V3",
+                    extra_gpios: list[str] | None = None) -> dict[str, str]:
     """ball -> net for every used ball (peripherals + USB + SWD + NRST/BOOT +
-    power domains). This is the single source for board pad nets and the
-    schematic pin map.
+    power domains + optional extra_gpios for sensor DRDY/INT lines). This is
+    the single source for board pad nets and the schematic pin map.
 
     want: peripheral want-list (default PX4_WANT). pwm_map: TIM signal ->
     PWM net (default keeps the legacy PWM_<tim><ch> naming; FC_PWM_MAP gives
     the Pixhawk-class PWM_CH1-8 channels). When both ball_xy and dest_xy are
     given, uses destination-aware MCMF allocate_spatial() instead of
     alphabetical greedy allocation to eliminate BGA escape jams."""
+    import math as _math
+
     cfg = MCU_CONFIG[variant]
     want = list(want) if want is not None else list(PX4_WANT)
     want = want + USB_SIGNALS[variant] + SWD_SIGNALS
@@ -383,15 +393,56 @@ def build_ball_nets(variant: str, pins: dict,
     # peripherals -> functional nets
     for sig, a in alloc.items():
         nets[a["ball"]] = _signal_to_net(sig, a["pin"], pwm_map)
-    # dedicated non-AF pins
+    # power domains first (include PDR_ON -> 3V3 unless variant uses PDR_ON as BOOT)
+    pdr_is_boot = "PDR_ON" in BOOT_NAMES.get(variant, ())
+    nets.update(power_balls(pins, vdda_net=vdda_net, include_pdr_on=not pdr_is_boot))
+    # dedicated non-AF pins (NRST, BOOT0)
     for pos, info in pins.items():
         n = info["name"]
         if n in NRST_NAMES:
             nets[pos] = "NRST"
         elif n in BOOT_NAMES[variant]:
             nets[pos] = "BOOT0"
-    # power domains (override nothing above)
-    nets.update(power_balls(pins))
+    # Allocate free outer-ring GPIO balls for extra board-level signals (e.g. sensor DRDY/INT)
+    if extra_gpios:
+        free_io = [
+            pos for pos, info in sorted(pins.items())
+            if pos not in nets and info.get("type") == "I/O"
+            and re.match(r"^P[A-K]\d+$", str(info.get("name") or ""))
+        ]
+        if ball_xy:
+            xs = sorted({round(x, 3) for x, _ in ball_xy.values()})
+            ys = sorted({round(y, 3) for _, y in ball_xy.values()})
+            x_idx = {v: i for i, v in enumerate(xs)}
+            y_idx = {v: i for i, v in enumerate(ys)}
+            nx, ny = len(xs), len(ys)
+            cx = (xs[0] + xs[-1]) / 2.0
+            cy = (ys[0] + ys[-1]) / 2.0
+
+            def _ring(p: str) -> int:
+                bx, by = ball_xy[p]
+                i = x_idx[round(bx, 3)]
+                j = y_idx[round(by, 3)]
+                return min(i, j, nx - 1 - i, ny - 1 - j)
+        else:
+            cx = cy = 0.0
+
+            def _ring(p: str) -> int:
+                return 0
+
+        for gnet in extra_gpios:
+            if not free_io:
+                break
+            if ball_xy and dest_xy and gnet in dest_xy:
+                dx, dy = dest_xy[gnet]
+                best = min(
+                    free_io,
+                    key=lambda p: (_ring(p) * 3.0 + _math.hypot(ball_xy[p][0] - dx, ball_xy[p][1] - dy), p),
+                )
+            else:
+                best = free_io[0]
+            nets[best] = gnet
+            free_io.remove(best)
     return nets
 
 

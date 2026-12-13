@@ -191,7 +191,8 @@ class TestPowerLayerReservation:
     def test_pcb_py_power_layer_types(self):
         src = (REPO / "fluxpcb" / "kicadgen" / "pcb.py").read_text(
             encoding="utf-8")
-        assert '(2 "In2.Cu" power' in src and '(3 "In3.Cu" power' in src
+        # 6L BGA stackup reserves In1.Cu (GND) and In4.Cu (PWR) as power planes
+        assert '(1 "In1.Cu" power' in src and '(4 "In4.Cu" power' in src
 
     def test_plane_integrity_regex_accepts_suffixed_names(self):
         src = (REPO / "fluxpcb" / "gates" / "__init__.py").read_text(

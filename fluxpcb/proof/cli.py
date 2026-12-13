@@ -38,7 +38,8 @@ def main(argv=None):
     z = sub.add_parser('certify')
     z.add_argument('--board', required=True)
     z.add_argument('--rules')
-    z.add_argument('--profile', default='lean+fab')
+    z.add_argument('--profile', default=None,
+                   help='kernel profile (defaults to "full" when --spec is given, else "lean+fab")')
     z.add_argument('--domain', help='JSON list of domain claims')
     z.add_argument('--spec', help='requirements JSON (compiled to conjectures)')
     z.add_argument('--process', help='fab profile (jlc) as extra obligations')
@@ -180,7 +181,8 @@ def main(argv=None):
         spec = None
         if a.spec:
             spec = spec_mod.load(a.spec).raw
-        r = framework.certify(a.board, crules, profile=a.profile,
+        eff_profile = a.profile or ('full' if spec is not None else 'lean+fab')
+        r = framework.certify(a.board, crules, profile=eff_profile,
                               domain_claims=dom,
                               route_nets=nets or None,
                               workdir=a.workdir, spec=spec,

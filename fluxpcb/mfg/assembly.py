@@ -27,7 +27,9 @@ import os
 
 SMT_HINTS = ('0402', '0603', '0805', '1206', '1210', 'sot', 'soic', 'tssop',
              'msop', 'ssop', 'qfn', 'qfp', 'lqfp', 'bga', 'dfn', 'smd',
-             'sod', 'melf', 'plcc', 'soj')
+             'sod', 'melf', 'plcc', 'soj', 'lga', 'wlcsp', 'csp', 'crystal',
+             'xtal', '5032', '3225', '3215', '2016', 'microsd', 'usb_c',
+             'type-c', 'sma', 'smb', 'smc')
 THT_HINTS = ('tht', 'pth', 'dip', 'to-220', 'to220', 'to-92', 'to92',
              'pinheader', 'pin header', 'hdr', 'sip', 'axial', 'radial',
              'do-41', 'do-35', 'do-201', 'screw', 'terminal', 'conn-tht')
@@ -136,10 +138,32 @@ def write(project_dir, fab_dir, bom, spec, positions_csv=None):
                                           'rot', 'side'])
         w.writeheader()
         w.writerows(rows)
+    # Also emit JLC SMT CPL format (Designator,Mid X,Mid Y,Layer,Rotation in mm)
+    jlc_cpl_path = os.path.join(fab_dir, 'jlc_cpl.csv')
+    with open(jlc_cpl_path, 'w', encoding='utf-8', newline='') as f:
+        w = csv.DictWriter(
+            f, fieldnames=['Designator', 'Mid X', 'Mid Y', 'Layer', 'Rotation'])
+        w.writeheader()
+        for r in rows:
+            try:
+                xv = f"{float(r['x']):.4f}mm"
+                yv = f"{float(r['y']):.4f}mm"
+                rv = f"{float(r['rot']) % 360.0:.2f}"
+            except (TypeError, ValueError):
+                xv, yv, rv = str(r['x']), str(r['y']), str(r['rot'])
+            side_raw = str(r.get('side') or 'top').strip().lower()
+            w.writerow({
+                'Designator': r['ref'],
+                'Mid X': xv,
+                'Mid Y': yv,
+                'Layer': 'Bottom' if side_raw.startswith('b') else 'Top',
+                'Rotation': rv,
+            })
     summary = {'status': 'ok' if not missing else 'partial',
                'classes': {k: len(v) for k, v in classes.items()
                            if isinstance(v, list)},
                'cpl_rows': len(rows), 'cpl': cpl_path,
+               'jlc_cpl': jlc_cpl_path,
                'missing': missing, 'quantity': q,
                'unknown_refs': classes['unknown']}
     with open(os.path.join(fab_dir, 'assembly.json'), 'w', encoding='utf-8') as f:

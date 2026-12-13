@@ -53,11 +53,11 @@ FluxPCB 在 **autorouter-bench** 真实板上的成绩（KiCad DRC 相机评分�
 | stmp157-som-evb | 905 | — | — | 100% · 0 · 1068s |
 | imx8mp-som-evb | 997 | — | — | 100% · 0 · 1082s |
 
-### H7 BGA 飞控（6 层，TFBGA240）
+### H743 6 层 BGA 飞控（TFBGA240 · 36×36/50×50 mm · 6 层）
 
-- 板真实 0.10mm 间距下，单次自动布线 **14 未连接 / 259 = 94.6%**
-  （原 71 opens），0 个间距错误，约 460 秒。
-  剩余：14 个连接器级断点 + 5 个孔间距。
+- **纯自研 PathFinder v4 + 12 组件领域形式化闭环**：**69/69 全连通**，**`cert.ok == True`**（74/74 Lean 4 + Fab proven，13/13 `profile='full'` 物理领域断言 `derived`，0 unknown / 0 refuted，**2.9 s** 完成认证），独立 KiCad 10 DRC **0 violations / 0 unconnected**。
+- **官方 119 例 PCBWorld-Bench**（纯内置 PathFinder v4，零 Freerouting、零 LLM）：**110/119（92.4%）**，全部 **119/119 块板零 DRC 错、零悬空线头**（总计 4.1 分钟）。
+- 统一 CLI 与工程化入口：`flux route` / `flux certify` / `flux mfg` / `flux mcp`（`flux-mcp`），详细交接与复现见 [`HANDOFF.md`](HANDOFF.md)。
 
 ---
 
